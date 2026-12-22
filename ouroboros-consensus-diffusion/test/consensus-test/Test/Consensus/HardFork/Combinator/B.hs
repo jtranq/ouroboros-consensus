@@ -364,6 +364,7 @@ blockForgingB :: Monad m => BlockForging m BlockB
 blockForgingB =
   BlockForging
     { forgeLabel = "BlockB"
+    , forgeEbCapacityScale = maxBound
     , canBeLeader = ()
     , updateForgeState = \_ _ _ -> return $ ForgeStateUpdated ()
     , checkCanForge = \_ _ _ _ _ -> return ()

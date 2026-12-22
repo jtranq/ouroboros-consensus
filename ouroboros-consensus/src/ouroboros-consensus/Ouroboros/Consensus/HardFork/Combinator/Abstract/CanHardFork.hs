@@ -77,7 +77,7 @@ class
   , Show (HardForkTxMeasurePhase2 xs)
   , TxMeasurePhase2Metrics (HardForkTxMeasurePhase2 xs)
   , -- \* Endorser block
-    Measure (HardForkTxEbMeasure xs)
+    ScalableMeasure (HardForkTxEbMeasure xs)
   , NoThunks (HardForkTxEbMeasure xs)
   , Eq (HardForkTxEbMeasure xs)
   , Show (HardForkTxEbMeasure xs)

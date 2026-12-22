@@ -731,7 +731,9 @@ prepareBlock forgeEventTracer cfg systemTime chainDB leiosDb mempool blockForgin
         slot
         st
         (LedgerDB.roforkerReadTables forker)
-        (blockCapacity, ebCapacityTxMeasure lcfg st)
+        ( blockCapacity
+        , scaleEbCapacity (Proxy @blk) (forgeEbCapacityScale blockForging) (ebCapacityTxMeasure lcfg st)
+        )
         (realToFrac (onset `diffRelTime` now))
     trace $
       TraceForgingMempoolSnapshot

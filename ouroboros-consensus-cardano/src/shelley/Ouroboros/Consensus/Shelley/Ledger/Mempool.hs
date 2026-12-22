@@ -656,6 +656,13 @@ data AlonzoMeasure = AlonzoMeasure
     Measure
     via (InstantiatedAt Generic AlonzoMeasure)
 
+instance ScalableMeasure AlonzoMeasure where
+  scaleMeasure factor AlonzoMeasure{byteSize, exUnits} =
+    AlonzoMeasure
+      { byteSize = scaleMeasure factor byteSize
+      , exUnits = fmap (scaleMeasure factor) exUnits
+      }
+
 instance HasByteSize AlonzoMeasure where
   txMeasureByteSize = unIgnoringOverflow . byteSize
 
@@ -789,6 +796,9 @@ newtype RefScriptSize = RefScriptSize {refScriptsSize :: IgnoringOverflow ByteSi
   deriving (Eq, Generic, Show)
   deriving newtype (NoThunks, Measure, Semigroup, Monoid)
 
+instance ScalableMeasure RefScriptSize where
+  scaleMeasure factor (RefScriptSize bytes) = RefScriptSize (scaleMeasure factor bytes)
+
 instance TxMeasurePhase2Metrics RefScriptSize where
   txMeasureMetricRefScriptsSizeBytes = unIgnoringOverflow . refScriptsSize
 
@@ -878,6 +888,15 @@ data DijkstraEbMeasure = DijkstraEbMeasure
   deriving
     Measure
     via (InstantiatedAt Generic DijkstraEbMeasure)
+
+-- | Scaling reference bytes also bounds the transaction count: every
+-- transaction contributes an encoded reference.
+instance ScalableMeasure DijkstraEbMeasure where
+  scaleMeasure factor DijkstraEbMeasure{ebClosureMeasure, txReferencesSize} =
+    DijkstraEbMeasure
+      { ebClosureMeasure = scaleMeasure factor ebClosureMeasure
+      , txReferencesSize = scaleMeasure factor txReferencesSize
+      }
 
 instance TxEbMeasureByteSize DijkstraEbMeasure where
   txEbMeasureByteSize = unIgnoringOverflow . txReferencesSize

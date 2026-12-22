@@ -32,6 +32,7 @@ module Ouroboros.Consensus.Ledger.SupportsMempool
   , LedgerSupportsMempool (..)
   , LocalTxMonitorTx
   , ReapplyTxsResult (..)
+  , ScalableMeasure (..)
   , TxId
   , TxLimits (..)
   , TxMeasure (..)
@@ -45,10 +46,12 @@ module Ouroboros.Consensus.Ledger.SupportsMempool
   , fixedTickedLedgerMajorProtocolVersionWord16
   , nothingMkMempoolApplyTxError
   , nothingTxLeiosMemoizedHashAndBytes
+  , scaleEbCapacity
   , toVersionWord16
   ) where
 
 import Cardano.Crypto.Hash (Hash)
+import Cardano.Ledger.BaseTypes (UnitInterval, unboundRational)
 import Cardano.Ledger.Binary.Version (MaxVersion, Version, getVersion64)
 import Cardano.Ledger.Hashes (EraIndependentTx, HASH)
 import Codec.Serialise (Serialise)
@@ -65,7 +68,7 @@ import qualified Data.Measure as M
 import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import Data.Type.Ord (type (<))
-import Data.Word (Word16, Word32)
+import Data.Word (Word16, Word32, Word64)
 import GHC.Generics
 import GHC.Stack (HasCallStack)
 import GHC.TypeNats (type (^))
@@ -450,7 +453,7 @@ class
   , TxMeasurePhase2Metrics (TxMeasurePhase2 blk)
   , Show (TxMeasurePhase2 blk)
   , -- \* Endorser block
-    Measure (TxEbMeasure blk)
+    ScalableMeasure (TxEbMeasure blk)
   , NoThunks (TxEbMeasure blk)
   , Eq (TxEbMeasure blk)
   , Show (TxEbMeasure blk)
@@ -563,6 +566,41 @@ class
     proxy blk ->
     TxEbMeasure blk ->
     TxMeasure blk
+
+-- | Componentwise scaling of a capacity, rounding each dimension down. The
+-- bounded factor ensures that scaling cannot increase a protocol limit.
+class Measure msr => ScalableMeasure msr where
+  scaleMeasure :: UnitInterval -> msr -> msr
+
+instance ScalableMeasure Natural where
+  scaleMeasure factor n = floor (unboundRational factor * fromIntegral n)
+
+instance ScalableMeasure (IgnoringOverflow ByteSize32) where
+  scaleMeasure factor (IgnoringOverflow (ByteSize32 bytes)) =
+    IgnoringOverflow . ByteSize32 . fromIntegral $
+      (floor (unboundRational factor * fromIntegral bytes) :: Word64)
+
+instance ScalableMeasure TrivialTxMeasurePhase2 where
+  scaleMeasure _ TrivialTxMeasurePhase2 = TrivialTxMeasurePhase2
+
+instance
+  (ScalableMeasure (TxMeasurePhase1 blk), ScalableMeasure (TxMeasurePhase2 blk)) =>
+  ScalableMeasure (TxMeasure blk)
+  where
+  scaleMeasure factor (TxMeasure phase1 phase2) =
+    TxMeasure (scaleMeasure factor phase1) (scaleMeasure factor phase2)
+
+-- | Scale every endorser-block capacity dimension. One preserves the protocol
+-- limits. If the node cannot forge a non-empty endorser block within the scaled
+-- capacity, it neither forges nor announces an endorser block. This is a local
+-- forging policy; validation and mempool admission use the full protocol limits.
+scaleEbCapacity ::
+  TxLimits blk =>
+  proxy blk ->
+  UnitInterval ->
+  TxEbMeasure blk ->
+  TxEbMeasure blk
+scaleEbCapacity _ = scaleMeasure
 
 -- | A class to get the "size" of an object to be included as part of a
 -- block body.

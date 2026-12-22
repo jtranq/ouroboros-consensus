@@ -9,7 +9,7 @@
 module Test.Consensus.Cardano.Capacity (tests) where
 
 import Cardano.Crypto.Leios (LeiosCommittee (..), LeiosSeat (..))
-import Cardano.Ledger.BaseTypes (StrictMaybe (SNothing))
+import Cardano.Ledger.BaseTypes (StrictMaybe (SNothing), boundRational)
 import qualified Cardano.Ledger.Core as Core
 import Cardano.Ledger.Dijkstra.PParams
   ( ppLeiosQuorumStakeThresholdL
@@ -27,6 +27,7 @@ import Cardano.Ledger.Shelley.Translation
   )
 import Cardano.Ledger.State (ssLeiosCommitteeL, ssStakeSetL)
 import Cardano.Slotting.EpochInfo (fixedEpochInfo)
+import Data.Maybe (fromJust)
 import qualified Data.Measure as Measure
 import Data.Proxy (Proxy (..))
 import Lens.Micro ((&), (.~))
@@ -41,6 +42,8 @@ import Ouroboros.Consensus.Byron.Ledger
 import Ouroboros.Consensus.Byron.Ledger.Ledger
   ( Ticked (TickedByronLedgerState)
   )
+import Ouroboros.Consensus.Cardano.Block (CardanoBlock)
+import Ouroboros.Consensus.Cardano.CanHardFork ()
 import Ouroboros.Consensus.Ledger.Basics
   ( LedgerConfig
   , LedgerState
@@ -51,6 +54,7 @@ import Ouroboros.Consensus.Ledger.SupportsMempool
   , IgnoringOverflow (..)
   , TxLimits (..)
   , TxMeasure (..)
+  , scaleEbCapacity
   )
 import Ouroboros.Consensus.Ledger.Tables
 import Ouroboros.Consensus.Protocol.Praos (Praos)
@@ -83,7 +87,7 @@ import Test.Consensus.Byron.Generators
 import Test.Consensus.Cardano.MockCrypto (MockCryptoCompatByron)
 import Test.Consensus.Shelley.Generators ()
 import Test.Tasty
-import Test.Tasty.HUnit (Assertion, testCase, (@?=))
+import Test.Tasty.HUnit (Assertion, assertBool, testCase, (@?=))
 import Test.Tasty.QuickCheck
 
 type Crypto = MockCryptoCompatByron
@@ -109,6 +113,8 @@ tests =
     , testProperty "Dijkstra" prop_dijkstra
     , testProperty "Dijkstra without a quorum" prop_dijkstraNoQuorum
     , testCase "Dijkstra transaction" test_dijkstraTxEbMeasure
+    , testCase "scaling rounds every dimension down" test_scaleCapacity
+    , testCase "reference bytes bound the transaction count" test_scaledReferenceCount
     ]
 
 -- | Both endorser-block measures are zero.
@@ -239,6 +245,68 @@ test_dijkstraTxEbMeasure =
       , exUnits = fromExUnits (ExUnits 1 2)
       }
   refScripts = RefScriptSize (IgnoringOverflow (ByteSize32 10))
+
+-- | Distinct, non-divisible dimensions catch omissions and rounding up. Large
+-- execution budgets also check that scaling does not lose integer precision.
+test_scaleCapacity :: Assertion
+test_scaleCapacity = do
+  scaleCapacity maxBound capacity @?= capacity
+  scaleCapacity minBound capacity @?= Measure.zero
+  -- The node uses the Cardano hard-fork block, so exercise the dispatch through
+  -- the hard-fork associated measure as well as the single-era block type.
+  scaleCardano minBound capacity @?= Measure.zero
+  scaleCardano maxBound capacity @?= capacity
+  scaleCardano (fromJust (boundRational (1 / 10))) capacity
+    @?= scaleCapacity (fromJust (boundRational (1 / 10))) capacity
+  scaleCapacity (fromJust (boundRational (1 / 10))) capacity
+    @?= DijkstraEbMeasure
+      { ebClosureMeasure =
+          TxMeasure
+            (AlonzoMeasure (IgnoringOverflow (ByteSize32 100)) (fromExUnits (ExUnits 200 900719925474099)))
+            (RefScriptSize (IgnoringOverflow (ByteSize32 400)))
+      , txReferencesSize = IgnoringOverflow (ByteSize32 500)
+      }
+ where
+  scaleCapacity = scaleEbCapacity (Proxy @(ShelleyBlock (Praos2 Crypto) DijkstraEra))
+  scaleCardano = scaleEbCapacity (Proxy @(CardanoBlock Crypto))
+  capacity =
+    DijkstraEbMeasure
+      { ebClosureMeasure =
+          TxMeasure
+            (AlonzoMeasure (IgnoringOverflow (ByteSize32 1001)) (fromExUnits (ExUnits 2002 9007199254740999)))
+            (RefScriptSize (IgnoringOverflow (ByteSize32 4004)))
+      , txReferencesSize = IgnoringOverflow (ByteSize32 5005)
+      }
+
+-- | Every transaction pays for a reference. The closure's byte and execution
+-- limits have room for eight transactions, but the scaled reference-byte limit
+-- holds only seven, so it also enforces the scaled transaction-count bound.
+test_scaledReferenceCount :: Assertion
+test_scaledReferenceCount = do
+  assertBool "seven references fit" (totalMeasure 7 Measure.<= capacity)
+  assertBool
+    "eight references exceed the scaled reference-byte limit"
+    (not (totalMeasure 8 Measure.<= capacity))
+ where
+  capacity =
+    scaleEbCapacity
+      (Proxy @(ShelleyBlock (Praos2 Crypto) DijkstraEra))
+      (fromJust (boundRational (1 / 2)))
+      DijkstraEbMeasure
+        { ebClosureMeasure =
+            TxMeasure
+              (AlonzoMeasure (IgnoringOverflow (ByteSize32 1000)) (fromExUnits (ExUnits 1000 1000)))
+              (RefScriptSize (IgnoringOverflow (ByteSize32 1000)))
+        , txReferencesSize = IgnoringOverflow (ByteSize32 (15 * 35))
+        }
+  transaction =
+    txEbMeasure
+      (Proxy @(ShelleyBlock (Praos2 Crypto) DijkstraEra))
+      ( TxMeasure
+          (AlonzoMeasure (IgnoringOverflow (ByteSize32 1)) (fromExUnits (ExUnits 1 1)))
+          (RefScriptSize (IgnoringOverflow (ByteSize32 1)))
+      )
+  totalMeasure n = foldr Measure.plus Measure.zero (replicate n transaction)
 
 {-------------------------------------------------------------------------------
   Fixtures
