@@ -9,3 +9,7 @@ Use `--benchmark-ledger-ops` on an in-memory Conway database. Leave `CARDANO_COM
 For an additional correctness run set `CARDANO_COMMITMENT_AUDIT` to an existing output directory in combined mode. This rebuilds the final UTxO commitment, checks stake on each block, reapplies a sample update and writes `index.bin` and `example.json`. Allow 66 bytes per live output on disk. Audit work affects process memory and elapsed time.
 
 Use the release-compatible research branch for the published node 11.2.4 snapshot. The upstream-based research branch follows the newer ledger state format.
+
+To isolate UTxO updates set `CARDANO_COMMITMENT_BENCH=trace` and `CARDANO_COMMITMENT_TRACE` to a new file path. This mode records only net ledger changes. It skips building the index. Replay from the same checkpoint with `commitment-index` to compare different storage implementations on identical input.
+
+The trace begins with ASCII `UTXOv0`. Each block carries its slot (8 bytes) and change count (4 bytes). Each change carries a packed input (34 bytes) followed by the packed output length (4 bytes) and output bytes. A zero length denotes deletion. Integers use big endian. Inputs are sorted within each block. This is local benchmark data. It contains no authentication or rollback information.

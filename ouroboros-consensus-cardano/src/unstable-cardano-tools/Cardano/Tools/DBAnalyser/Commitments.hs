@@ -39,6 +39,7 @@ import Data.Aeson ((.=))
 import qualified Data.Aeson as JSON
 import qualified Data.ByteString as B
 import Data.ByteString (ByteString)
+import qualified Data.ByteString.Builder as Builder
 import Data.Foldable (toList)
 import Data.IORef
 import Data.List (intercalate)
@@ -63,7 +64,7 @@ import Ouroboros.Consensus.Shelley.Ledger.SupportsProtocol ()
 import qualified Ouroboros.Consensus.Storage.LedgerDB as DB
 import qualified Ouroboros.Consensus.Util.IOLike as IO
 import Ouroboros.Network.Magic (NetworkMagic (..))
-import System.Environment (lookupEnv)
+import System.Environment (getEnv, lookupEnv)
 import System.FilePath ((</>))
 import System.IO (IOMode (WriteMode), hPutStrLn, stderr, withBinaryFile)
 
@@ -144,6 +145,21 @@ hex :: ByteString -> String
 hex = concatMap (\w -> if w < 16 then '0' : showHex w "" else showHex w "") . B.unpack
 
 benchmark :: Word64 -> String -> DB.LedgerDB IO Block -> (Step Block -> IO a) -> IO a
+-- Capture the ledger's net changes once to compare index implementations
+-- without including validation, deserialization or the node heap in each run.
+benchmark _ "trace" _ run = do
+  path <- getEnv "CARDANO_COMMITMENT_TRACE"
+  let record (k,v) = Builder.byteString k <> case v of
+        Nothing -> Builder.word32BE 0
+        Just b -> Builder.word32BE (fromIntegral (B.length b)) <> Builder.byteString b
+  withBinaryFile path WriteMode $ \h -> do
+    B.hPut h "UTXOv0"
+    run $ \blk st -> do
+      let SlotNo slot = blockSlot blk
+          delta = changes st
+      Builder.hPutBuilder h $
+        Builder.word64BE slot <> Builder.word32BE (fromIntegral (M.size delta))
+        <> foldMap record (M.toAscList delta)
 benchmark network mode db run = do
   unless (mode `elem` ["transactions","utxo","stake","combined"]) $
     fail "unknown CARDANO_COMMITMENT_BENCH mode"
