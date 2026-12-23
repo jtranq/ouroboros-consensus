@@ -28,6 +28,7 @@ import Cardano.Crypto.Hash (hashToBytes)
 import Cardano.Ledger.BaseTypes (unNonZero)
 import Cardano.Ledger.Coin (unCoin, unCompactCoin)
 import qualified Cardano.Ledger.Commitment as C
+import qualified Cardano.Ledger.Commitment.Storage as Disk
 import qualified Cardano.Ledger.Core as Core
 import Cardano.Ledger.Keys (KeyHash (..))
 import qualified Cardano.Ledger.Shelley.API as SL
@@ -40,6 +41,7 @@ import qualified Data.Aeson as JSON
 import qualified Data.ByteString as B
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Builder as Builder
+import Data.Char (digitToInt, isHexDigit)
 import Data.Foldable (toList)
 import Data.IORef
 import Data.List (intercalate)
@@ -98,15 +100,18 @@ changes st =
    in M.fromList [(packByteString k, encode d) | (k,d) <- M.toList m]
 
 rebuild :: DB.LedgerDB IO Block -> IO C.UTxO
-rebuild db = DB.withTipForker db $ \frk -> do
+rebuild db = scanTables db C.empty (\tree batch -> either fail pure $ C.insertBatch tree batch)
+
+scanTables :: DB.LedgerDB IO Block -> t -> (t -> [(ByteString,ByteString)] -> IO t) -> IO t
+scanTables db initial insert = DB.withTipForker db $ \frk -> do
   let go !tree prev = do
         (LedgerTables (ValuesMK m), next) <- DB.forkerRangeReadTables frk prev
         let batch = [(packByteString k, output v) | (k,v) <- M.toAscList m]
-        updated <- either fail pure (C.insertBatch tree batch)
+        updated <- insert tree batch
         case next of
           Nothing -> pure updated
           Just k -> go updated (DB.PreviousQueryWasUpTo k)
-  go C.empty DB.NoPreviousQuery
+  go initial DB.NoPreviousQuery
 
 active :: LedgerState Block mk -> (Word64, PoolDistr)
 active (LedgerStateConway st) =
@@ -127,7 +132,59 @@ txIds (BlockConway b) = case Shelley.shelleyBlockRaw b of
   SL.Block _ body -> map (packByteString . Core.txIdTx) (toList (body ^. Core.txSeqBlockBodyL))
 txIds _ = error "commitment replay requires Conway blocks"
 
-data Cache = Cache !C.UTxO !Word64 !C.Rows
+data Policy = Immediate | Incremental
+
+data Index = Memory !C.UTxO | Persistent !Policy !Disk.Store !Disk.Point !Int !C.Digest
+
+indexRoot :: Index -> C.Digest
+indexRoot (Memory t) = C.root t
+indexRoot (Persistent _ _ _ _ r) = r
+
+indexCount :: Index -> IO Int
+indexCount (Memory t) = pure (C.count t)
+indexCount (Persistent _ store _ _ _) = Disk.entries store
+
+-- Flush after a busy block or a long gap between checkpoints. The stale
+-- budget is deliberately small enough to exercise rotation on the fixture.
+save :: Policy -> Disk.Store -> Disk.Point -> Int -> IO ()
+save policy store pt@(Disk.Point _ slotNo hash) blocks = do
+  pending <- Disk.pendingBytes store
+  start <- getMonotonicTimeNSec
+  let commit = case policy of
+        Immediate -> Disk.checkpoint
+        Incremental -> Disk.incrementalCheckpoint
+  stats <- commit store pt (128 * 1024 * 1024)
+  end <- getMonotonicTimeNSec
+  root <- Disk.currentRoot store
+  hPutStrLn stderr $ intercalate "," ["checkpoint",show slotNo,hex hash,hex root,show blocks,
+    show pending,show (Disk.appended stats),show (Disk.activeBytes stats),
+    show (Disk.retainedBytes stats),show (Disk.peakBytes stats),
+    show (Disk.compacted stats),show (end-start)]
+
+advance :: Index -> Block -> Changes -> IO Index
+advance (Memory t) _ delta = Memory <$> either fail pure (C.apply t delta)
+advance (Persistent policy store (Disk.Point network _ _) n _) blk delta = do
+  let SlotNo slotNo = blockSlot blk
+      pt = Disk.Point network slotNo (toRawHash (Proxy @Block) (blockHash blk))
+  Disk.stage store delta
+  pending <- Disk.pendingBytes store
+  let due = n+1 >= 1024 || pending >= 32 * 1024 * 1024
+  when due $ save policy store pt (n+1)
+  Persistent policy store pt (if due then 0 else n+1) <$> Disk.currentRoot store
+
+finish :: Index -> IO ()
+finish (Persistent policy store point n _) | n > 0 = save policy store point n
+finish _ = pure ()
+
+rootFromHex :: String -> IO ByteString
+rootFromHex s
+  | length s == 64 && all isHexDigit s = pure (B.pack (go s))
+  | otherwise = fail "expected a 32-byte UTxO root in hexadecimal"
+  where
+    go (a:b:xs) = fromIntegral (16 * digitToInt a + digitToInt b) : go xs
+    go _ = []
+
+data Cache = Cache !Index !Word64 !C.Rows
 data Sample = Sample
   !Word64 !Word64 !Word64 !Int !ByteString
   !Word64 !Word64 !Word64 !Word64
@@ -160,9 +217,37 @@ benchmark _ "trace" _ run = do
       Builder.hPutBuilder h $
         Builder.word64BE slot <> Builder.word32BE (fromIntegral (M.size delta))
         <> foldMap record (M.toAscList delta)
+benchmark network mode db run | mode `elem` ["persistent","incremental"] = do
+  let policy = if mode == "incremental" then Incremental else Immediate
+  directory <- getEnv "CARDANO_COMMITMENT_STORE"
+  resume <- lookupEnv "CARDANO_COMMITMENT_RESUME"
+  tip <- IO.atomically $ DB.currentPoint db
+  pt <- case tip of
+    BlockPoint (SlotNo slotNo) hash -> pure $ Disk.Point network slotNo (toRawHash (Proxy @Block) hash)
+    _ -> fail "persistent replay needs a non-genesis starting point"
+  let start store = do
+        r <- Disk.currentRoot store
+        replay network "combined" db run (Persistent policy store pt 0 r)
+  case resume of
+    Nothing -> Disk.withNew directory $ \store -> do
+      timed "initial_index" $ scanTables db () (\() -> Disk.seed store)
+      save policy store pt 0
+      start store
+    Just value -> do
+      expected <- rootFromHex value
+      begin <- getMonotonicTimeNSec
+      Disk.withRecovered directory pt expected $ \store -> do
+        end <- getMonotonicTimeNSec
+        hPutStrLn stderr $ "recovery_ns=" ++ show (end-begin)
+        start store
 benchmark network mode db run = do
   unless (mode `elem` ["transactions","utxo","stake","combined"]) $
     fail "unknown CARDANO_COMMITMENT_BENCH mode"
+  initial <- if mode `elem` ["combined","utxo"] then timed "initial_index" (rebuild db) else pure C.empty
+  replay network mode db run (Memory initial)
+
+replay :: Word64 -> String -> DB.LedgerDB IO Block -> (Step Block -> IO a) -> Index -> IO a
+replay network mode db run tree0 = do
   stats <- lookupEnv "CARDANO_COMMITMENT_CSV"
   auditDir <- lookupEnv "CARDANO_COMMITMENT_AUDIT"
   when (auditDir /= Nothing && mode /= "combined") $ fail "audit requires combined mode"
@@ -170,9 +255,12 @@ benchmark network mode db run = do
       stake pd = if enabled "stake" then uncurry C.pools (weights pd) else C.transactions []
   tip <- IO.atomically $ DB.getVolatileTip db
   let (epoch0,pd0) = active (ledgerState tip)
-  tree0 <- if enabled "utxo" then timed "initial_index" (rebuild db) else pure C.empty
+  case (auditDir,tree0) of
+    (Just _,Persistent {}) -> fail "audit requires the in-memory index"
+    _ -> pure ()
   initial <- timed "initial_cache" $ evaluate (Cache tree0 epoch0 (stake pd0))
-  hPutStrLn stderr $ "initial_entries=" ++ show (C.count tree0)
+  n0 <- indexCount tree0
+  hPutStrLn stderr $ "initial_entries=" ++ show n0
   cache <- newIORef initial
   samples <- newIORef []
   audit <- newIORef (fail "audit needs a block with at least one live output")
@@ -188,30 +276,32 @@ benchmark network mode db run = do
         !tx = C.transactions ids
     afterTx <- getMonotonicTimeNSec
     let delta = if enabled "utxo" then changes st else M.empty
-    !tree <- either fail pure (C.apply previous delta)
+    !tree <- advance previous blk delta
     afterIndex <- getMonotonicTimeNSec
     let !digest = case mode of
           "transactions" -> C.rowsRoot tx
-          "utxo" -> C.root tree
+          "utxo" -> indexRoot tree
           "stake" -> C.rowsRoot poolRows
-          _ -> C.combine ctx (C.rowsRoot tx) (C.root tree) (C.rowsRoot poolRows)
+          _ -> C.combine ctx (C.rowsRoot tx) (indexRoot tree) (C.rowsRoot poolRows)
     writeIORef cache $! Cache tree e poolRows
     end <- getMonotonicTimeNSec
     let !sample = Sample slot e (end-start) (M.size delta) digest
                     (afterStake-start) (afterTx-afterStake) (afterIndex-afterTx) (end-afterIndex)
-                    (C.rowsRoot poolRows) (C.rowsRoot tx) (C.root tree)
+                    (C.rowsRoot poolRows) (C.rowsRoot tx) (indexRoot tree)
     modifyIORef' samples (sample:)
-    case auditDir of
-      Just dir -> do
+    case (auditDir,previous,tree) of
+      (Just dir,Memory prev,Memory next) -> do
         unless (C.rowsRoot poolRows == C.rowsRoot (uncurry C.pools (weights pd))) $
           fail "cached stake differs from ledger view"
         case [(key,v) | (key,Just v) <- M.toList delta] of
           kv:_ | not (null ids) ->
-            writeIORef audit (check dir ctx ids tx pd poolRows kv previous delta tree digest)
+            writeIORef audit (check dir ctx ids tx pd poolRows kv prev delta next digest)
           _ -> pure ()
-      Nothing -> pure ()
+      _ -> pure ()
   Cache final _ _ <- readIORef cache
-  hPutStrLn stderr $ "final_entries=" ++ show (C.count final)
+  finish final
+  finalCount <- indexCount final
+  hPutStrLn stderr $ "final_entries=" ++ show finalCount
   case stats of
     Nothing -> pure ()
     Just path -> do
@@ -220,15 +310,15 @@ benchmark network mode db run = do
             [show slot, show e, show ns, show n, hex h, show sn, show tn, show un, show cn, hex sr, hex tr, hex ur]
           header = "slot,epoch,ns,changes,root,stakeNs,txNs,utxoNs,combineNs,stakeRoot,txRoot,utxoRoot"
       writeFile path $ unlines (header : map row xs)
-  case auditDir of
-    Nothing -> pure ()
-    Just dir -> do
+  case (auditDir,final) of
+    (Just dir,Memory t) -> do
       readIORef audit >>= id
-      timed "export" $ withBinaryFile (dir </> "index.bin") WriteMode (\h -> C.writeIndex h final)
+      timed "export" $ withBinaryFile (dir </> "index.bin") WriteMode (\h -> C.writeIndex h t)
       rebuilt <- timed "final_rebuild" (rebuild db)
-      unless (C.root rebuilt == C.root final && C.count rebuilt == C.count final) $
+      unless (C.root rebuilt == C.root t && C.count rebuilt == C.count t) $
         fail "incremental index differs from ledger tables"
       hPutStrLn stderr "full_rebuild_match=true"
+    _ -> pure ()
   pure result
 
 -- Keep the last suitable block for proof and rollback checks outside the

@@ -13,3 +13,9 @@ Use the release-compatible research branch for the published node 11.2.4 snapsho
 To isolate UTxO updates set `CARDANO_COMMITMENT_BENCH=trace` and `CARDANO_COMMITMENT_TRACE` to a new file path. This mode records only net ledger changes. It skips building the index. Replay from the same checkpoint with `commitment-index` to compare different storage implementations on identical input.
 
 The trace begins with ASCII `UTXOv0`. Each block carries its slot (8 bytes) and change count (4 bytes). Each change carries a packed input (34 bytes) followed by the packed output length (4 bytes) and output bytes. A zero length denotes deletion. Integers use big endian. Inputs are sorted within each block. This is local benchmark data. It contains no authentication or rollback information.
+
+The POSIX storage experiment adds two combined modes. Set `CARDANO_COMMITMENT_STORE` to a new directory and `CARDANO_COMMITMENT_BENCH` to `persistent` for synchronous compaction or `incremental` to copy a range of buckets per block. Both compute the same commitment as `combined`. A checkpoint is written after 1,024 blocks or 32 MiB of staged bucket writes, whichever comes first. A short final interval is flushed outside the last block timer. The log records the point, root, interval, file sizes and duration of each checkpoint.
+
+For a restart, use the same directory and set `CARDANO_COMMITMENT_RESUME` to the known hexadecimal UTxO root at the exact ledger point selected by `--analyse-from`. The index checks the network, slot and block hash and recomputes the UTxO root. Recovery only restores the commitment index. The analyser still needs the underlying Cardano ledger state. The two most recent checkpoints are retained for rollback. The caller must rebuild from a matching ledger state when neither checkpoint applies.
+
+These modes are for offline tests with a dedicated directory. They do not modify block processing in a running node or authenticate a root for a light client.
