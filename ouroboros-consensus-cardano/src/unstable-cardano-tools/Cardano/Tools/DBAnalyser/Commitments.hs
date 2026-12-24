@@ -35,7 +35,7 @@ import qualified Cardano.Ledger.Shelley.API as SL
 import Cardano.Ledger.Shelley.LedgerState (nesEL, nesPd)
 import Cardano.Ledger.State (IndividualPoolStake (..), PoolDistr (..))
 import Control.Exception (evaluate)
-import Control.Monad (unless)
+import Control.Monad (unless, when)
 import qualified Data.ByteString as B
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Builder as Builder
@@ -145,7 +145,50 @@ pairReplay network mode start run = do
         <> field (Builder.word64Dec (end-begin)) <> field (Builder.byteStringHex digest)
         <> field (Builder.byteStringHex tx) <> Builder.byteStringHex stakeHash <> Builder.char8 '\n'
 
+-- Both arms write one fixed-width record per block and the same stake
+-- inputs per epoch. Changing the volume of instrumentation between arms
+-- would add filesystem costs to the measured effect of the commitment.
+readiness :: Word64 -> Bool -> (Step Block -> IO a) -> IO a
+readiness network enabled run = do
+  prefix <- getEnv "CARDANO_COMMITMENT_OUTPUT"
+  cache <- newIORef Nothing
+  lastEpoch <- newIORef Nothing
+  let !zero = B.replicate 32 0
+  withBinaryFile (prefix <> ".pools") WriteMode $ \pools ->
+    withBinaryFile (prefix <> ".samples") WriteMode $ \samples ->
+      timed "replay" $
+        run $ \blk st -> do
+          let SlotNo slot = blockSlot blk
+              (epoch,pd) = active st
+              context = C.Context network slot epoch
+          begin <- getMonotonicTimeNSec
+          (!tx,!stake,!root) <- if enabled then do
+            !tx <- evaluate (Pair.txRoot (Pair.transactions (txIds blk)))
+            previous <- readIORef cache
+            let !current = case previous of
+                  Nothing -> Pair.stake epoch (weights pd)
+                  Just old -> Pair.advance old epoch (weights pd)
+                !stake = Pair.stakeRoot current
+                !root = Pair.combine context tx stake
+            writeIORef cache (Just current)
+            pure (tx,stake,root)
+            else pure (zero,zero,zero)
+          end <- getMonotonicTimeNSec
+          Builder.hPutBuilder samples $
+            Builder.word64BE slot <> Builder.word64BE epoch <> Builder.word64BE (end-begin)
+              <> Builder.byteString tx <> Builder.byteString stake <> Builder.byteString root
+          prev <- readIORef lastEpoch
+          when (prev /= Just epoch) $ do
+            writeIORef lastEpoch (Just epoch)
+            let (total,rows) = weights pd
+                row (key,amount) = Builder.byteString key <> Builder.word64BE amount
+            Builder.hPutBuilder pools $
+              Builder.word64BE epoch <> Builder.word64BE total
+                <> Builder.word32BE (fromIntegral (length rows)) <> foldMap row rows
+
 benchmark :: Word64 -> String -> DB.LedgerDB' IO Block -> (Step Block -> IO a) -> IO a
+benchmark network "readiness-off" _ run = readiness network False run
+benchmark network "readiness-on" _ run = readiness network True run
 benchmark network mode db run = do
   unless (mode `elem` ["pair-tx","pair-stake","pair-both"]) (fail "unsupported benchmark")
   tip <- IO.atomically $ DB.getVolatileTip db
