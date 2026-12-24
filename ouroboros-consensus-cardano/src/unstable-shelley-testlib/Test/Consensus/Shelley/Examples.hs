@@ -205,7 +205,7 @@ fromShelleyLedgerExamples
                 , shelleyTipHash = hash
                 }
         , shelleyLedgerState = leNewEpochState
-        , shelleyLedgerTransition = ShelleyTransitionInfo{shelleyAfterVoting = 0}
+        , shelleyLedgerTransition = ShelleyTransitionInfo{shelleyAfterVoting = 0, shelleyStakeRoot = Nothing}
         , shelleyLedgerTables = LedgerTables EmptyMK
         }
     chainDepState = TPraosState (NotOrigin 1) pleChainDepState
@@ -271,6 +271,7 @@ fromShelleyLedgerExamplesPraos
           , hbBodySize = SL.bsize bhBody
           , hbBodyHash = SL.bhash bhBody
           , hbOCert = SL.bheaderOCert bhBody
+          , hbCommitment = Nothing
           , hbProtVer = SL.bprotver bhBody
           }
       hSig = coerce bhSig
@@ -363,7 +364,7 @@ fromShelleyLedgerExamplesPraos
                 , shelleyTipHash = hash
                 }
         , shelleyLedgerState = leNewEpochState
-        , shelleyLedgerTransition = ShelleyTransitionInfo{shelleyAfterVoting = 0}
+        , shelleyLedgerTransition = ShelleyTransitionInfo{shelleyAfterVoting = 0, shelleyStakeRoot = Nothing}
         , shelleyLedgerTables = emptyLedgerTables
         }
     chainDepState =

@@ -363,7 +363,7 @@ translateLedgerStateByronToShelleyWrapper =
                       epochNo
                       (byronLedgerState ledgerByron)
                 , shelleyLedgerTransition =
-                    ShelleyTransitionInfo{shelleyAfterVoting = 0}
+                    ShelleyTransitionInfo{shelleyAfterVoting = 0, shelleyStakeRoot = Nothing}
                 , shelleyLedgerTables = emptyLedgerTables
                 }
         }

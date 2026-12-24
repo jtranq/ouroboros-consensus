@@ -34,6 +34,7 @@ import Cardano.Ledger.Hashes
   )
 import Cardano.Ledger.Keys (KeyRole (BlockIssuer), VKey)
 import Cardano.Protocol.Crypto (Crypto, VRF)
+import Cardano.Protocol.Praos.BlockHeader (CommitmentRoot)
 import Cardano.Protocol.TPraos.BlockHeader (PrevHash)
 import Cardano.Slotting.Block (BlockNo)
 import Cardano.Slotting.Slot (SlotNo)
@@ -109,6 +110,8 @@ class
   pHeaderHash :: ShelleyProtocolHeader proto -> ShelleyHash
   pHeaderPrevHash :: ShelleyProtocolHeader proto -> PrevHash
   pHeaderBodyHash :: ShelleyProtocolHeader proto -> Hash.Hash HASH EraIndependentBlockBody
+  pHeaderCommitment :: ShelleyProtocolHeader proto -> Maybe (Hash.Hash HASH CommitmentRoot)
+  pHeaderCommitment _ = Nothing
   pHeaderSlot :: ShelleyProtocolHeader proto -> SlotNo
   pHeaderBlock :: ShelleyProtocolHeader proto -> BlockNo
   pHeaderSize :: ShelleyProtocolHeader proto -> Natural
@@ -160,6 +163,7 @@ class ProtocolHeaderSupportsKES proto where
     Int ->
     -- | Protocol version
     ProtVer ->
+    Maybe (Hash.Hash HASH CommitmentRoot) ->
     m (ShelleyProtocolHeader proto)
 
 -- | ProtocolHeaderSupportsProtocol` provides support for the concrete

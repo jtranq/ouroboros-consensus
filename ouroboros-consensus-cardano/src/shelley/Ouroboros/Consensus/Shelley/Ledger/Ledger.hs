@@ -42,6 +42,7 @@ module Ouroboros.Consensus.Shelley.Ledger.Ledger
   , shelleyLedgerGenesis
 
     -- * Auxiliary
+  , ShelleyBlockError (..)
   , ShelleyLedgerEvent (..)
   , ShelleyReapplyException (..)
   , getPParams
@@ -97,8 +98,10 @@ import qualified Codec.CBOR.Encoding as CBOR
 import Codec.Serialise (decode, encode)
 import Control.Arrow (left, second)
 import qualified Control.Exception as Exception
+import Control.Monad (unless)
 import Control.Monad.Except
 import qualified Control.State.Transition.Extended as STS
+import Data.ByteString (ByteString)
 import Data.Coerce
 import Data.Functor.Identity
 import Data.MemPack
@@ -127,11 +130,13 @@ import Ouroboros.Consensus.Ledger.Tables.Utils
 import Ouroboros.Consensus.Protocol.Ledger.Util (isNewEpoch)
 import Ouroboros.Consensus.Shelley.Eras (ShelleyBasedEra (..))
 import Ouroboros.Consensus.Shelley.Ledger.Block
+import qualified Ouroboros.Consensus.Shelley.Ledger.Commitment as Commitment
 import Ouroboros.Consensus.Shelley.Ledger.Config
 import Ouroboros.Consensus.Shelley.Ledger.Protocol ()
 import Ouroboros.Consensus.Shelley.Protocol.Abstract
   ( EnvelopeCheckError
   , ShelleyProtocolHeader
+  , pHeaderCommitment
   , envelopeChecks
   )
 import Ouroboros.Consensus.Util
@@ -296,8 +301,8 @@ deriving instance
 
 -- | Information required to determine the hard fork point from Shelley to the
 -- next ledger
-newtype ShelleyTransition = ShelleyTransitionInfo
-  { shelleyAfterVoting :: Word32
+data ShelleyTransition = ShelleyTransitionInfo
+  { shelleyAfterVoting :: !Word32
   -- ^ The number of blocks in this epoch past the voting deadline
   --
   -- We record this to make sure that we can tell the HFC about hard forks
@@ -315,9 +320,16 @@ newtype ShelleyTransition = ShelleyTransitionInfo
   --    a new protocol version update scheduled on the next epoch boundary,
   --    and notify the HFC that we need to transition into a new era at that
   --    point.
+  , shelleyStakeRoot :: !(Maybe ByteString)
+  -- ^ Derived from nesPd for this branch. Discard at ticks that change the
+  -- epoch. A decoded snapshot recomputes it from its own ledger state.
   }
-  deriving stock (Eq, Show, Generic)
-  deriving newtype NoThunks
+  deriving stock (Show, Generic)
+  deriving anyclass NoThunks
+
+-- A cold cache after snapshot recovery represents the same ledger state.
+instance Eq ShelleyTransition where
+  a == b = shelleyAfterVoting a == shelleyAfterVoting b
 
 shelleyLedgerTipPoint ::
   LedgerState (ShelleyBlock proto era) mk ->
@@ -536,7 +548,7 @@ untickedShelleyLedgerTipPoint = shelleyTipToPoint . untickedShelleyLedgerTip
 type instance AuxLedgerEvent (ShelleyBlock proto era) = ShelleyLedgerEvent era
 
 instance ShelleyBasedEra era => IsLedger LedgerState (ShelleyBlock proto era) where
-  type LedgerErr LedgerState (ShelleyBlock proto era) = SL.BlockTransitionError era
+  type LedgerErr LedgerState (ShelleyBlock proto era) = ShelleyBlockError era
 
   applyChainTickLedgerResult
     evs
@@ -554,7 +566,7 @@ instance ShelleyBasedEra era => IsLedger LedgerState (ShelleyBlock proto era) wh
               -- The voting resets each epoch
               if isNewEpoch ei (shelleyTipSlotNo <$> shelleyLedgerTip) slotNo
                 then
-                  ShelleyTransitionInfo{shelleyAfterVoting = 0}
+                  ShelleyTransitionInfo{shelleyAfterVoting = 0, shelleyStakeRoot = Nothing}
                 else
                   shelleyLedgerTransition
           , tickedShelleyLedgerState = l'
@@ -626,10 +638,19 @@ instance
       . Core.neededTxInsForBlock
       . shelleyBlockRaw
 
+data ShelleyBlockError era
+  = ShelleyBodyError !(SL.BlockTransitionError era)
+  | InvalidCommitment !(Maybe Commitment.Root) !(Maybe Commitment.Root)
+  deriving Generic
+
+deriving instance ShelleyBasedEra era => Eq (ShelleyBlockError era)
+deriving instance ShelleyBasedEra era => Show (ShelleyBlockError era)
+deriving instance ShelleyBasedEra era => NoThunks (ShelleyBlockError era)
+
 data ShelleyReapplyException
   = forall era.
-    Show (SL.BlockTransitionError era) =>
-    ShelleyReapplyException (SL.BlockTransitionError era)
+    ShelleyBasedEra era =>
+    ShelleyReapplyException (ShelleyBlockError era)
 
 instance Show ShelleyReapplyException where
   show (ShelleyReapplyException err) = "(ShelleyReapplyException " <> show err <> ")"
@@ -653,7 +674,7 @@ applyHelper ::
   ShelleyBlock proto era ->
   Ticked LedgerState (ShelleyBlock proto era) ValuesMK ->
   Either
-    (SL.BlockTransitionError era)
+    (ShelleyBlockError era)
     ( LedgerResult
         (ShelleyBlock proto era)
         (LedgerState (ShelleyBlock proto era) DiffMK)
@@ -664,11 +685,23 @@ applyHelper f cfg blk stBefore = do
         , tickedShelleyLedgerState
         } = stowLedgerTables stBefore
 
+  let SL.Block hdr body = shelleyBlockRaw blk
+      (expected, stakeRoot) =
+        Commitment.derive
+          (SL.sgNetworkMagic $ shelleyLedgerGenesis cfg)
+          (blockSlot blk)
+          tickedShelleyLedgerState
+          body
+          (shelleyStakeRoot tickedShelleyLedgerTransition)
+      supplied = pHeaderCommitment hdr
+
   ledgerResult <-
-    f
-      globals
-      tickedShelleyLedgerState
-      (shelleyBlockRaw blk)
+    left ShelleyBodyError $
+      f globals tickedShelleyLedgerState (shelleyBlockRaw blk)
+
+  -- A correct KES signature authenticates the producer's claim only.
+  -- Compare it with the ticked state before exposing the new ledger version.
+  unless (supplied == expected) $ Left (InvalidCommitment expected supplied)
 
   let track ::
         LedgerState (ShelleyBlock proto era) ValuesMK ->
@@ -692,7 +725,8 @@ applyHelper f cfg blk stBefore = do
                   newNewEpochState
               , shelleyLedgerTransition =
                   ShelleyTransitionInfo
-                    { shelleyAfterVoting =
+                    { shelleyStakeRoot = stakeRoot
+                    , shelleyAfterVoting =
                         -- We count the number of blocks that have been applied after the
                         -- voting deadline has passed.
                         (if blockSlot blk >= votingDeadline then succ else id) $
@@ -824,7 +858,7 @@ encodeShelleyTransition ShelleyTransitionInfo{shelleyAfterVoting} =
 decodeShelleyTransition :: Decoder s ShelleyTransition
 decodeShelleyTransition = do
   shelleyAfterVoting <- CBOR.decodeWord32
-  return ShelleyTransitionInfo{shelleyAfterVoting}
+  return ShelleyTransitionInfo{shelleyAfterVoting, shelleyStakeRoot = Nothing}
 
 encodeShelleyLedgerState ::
   ShelleyCompatible proto era =>

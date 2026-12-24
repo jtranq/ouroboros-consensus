@@ -293,6 +293,21 @@ instance
       ]
 
 instance
+  ( Consensus.ShelleyBasedEra era
+  , LogFormatting (PredicateFailure (Ledger.EraRule "BBODY" era))
+  , NFData (PredicateFailure (Ledger.EraRule "BBODY" era))
+  ) =>
+  LogFormatting (ShelleyBlockError era)
+  where
+  forMachine dtal (ShelleyBodyError failure) = forMachine dtal failure
+  forMachine _ (InvalidCommitment expected supplied) =
+    mconcat
+      [ "kind" .= String "InvalidCommitment"
+      , "expected" .= fmap show expected
+      , "supplied" .= fmap show supplied
+      ]
+
+instance
   Consensus.ShelleyBasedEra era =>
   LogFormatting (ShelleyLedgerUpdate era)
   where

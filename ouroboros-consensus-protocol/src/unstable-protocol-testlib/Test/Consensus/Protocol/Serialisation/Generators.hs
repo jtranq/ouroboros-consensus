@@ -57,6 +57,7 @@ instance Praos.PraosCrypto c => Arbitrary (HeaderBody c) where
           <*> arbitrary
           <*> ocert
           <*> arbitrary
+          <*> arbitrary
 
 instance Praos.PraosCrypto c => Arbitrary (Header c) where
   arbitrary = do

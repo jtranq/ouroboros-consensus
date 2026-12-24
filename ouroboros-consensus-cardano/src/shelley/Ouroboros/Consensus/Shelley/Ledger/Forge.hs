@@ -11,7 +11,7 @@ import qualified Cardano.Ledger.Core as SL
   , mkBasicBlockBody
   , txSeqBlockBodyL
   )
-import qualified Cardano.Ledger.Shelley.API as SL (Block (..), extractValidatedTx)
+import qualified Cardano.Ledger.Shelley.API as SL (Block (..), extractValidatedTx, sgNetworkMagic)
 import qualified Cardano.Protocol.TPraos.BlockHeader as SL
 import Control.Exception
 import qualified Data.Sequence.Strict as Seq
@@ -23,10 +23,16 @@ import Ouroboros.Consensus.Ledger.SupportsMempool
 import Ouroboros.Consensus.Protocol.Abstract (CanBeLeader)
 import Ouroboros.Consensus.Protocol.Ledger.HotKey (HotKey)
 import Ouroboros.Consensus.Shelley.Ledger.Block
+import qualified Ouroboros.Consensus.Shelley.Ledger.Commitment as Commitment
 import Ouroboros.Consensus.Shelley.Ledger.Config
   ( shelleyProtocolVersion
   )
 import Ouroboros.Consensus.Shelley.Ledger.Integrity
+import Ouroboros.Consensus.Shelley.Ledger.Ledger
+  ( ShelleyTransition (shelleyStakeRoot)
+  , Ticked (tickedShelleyLedgerState, tickedShelleyLedgerTransition)
+  , shelleyLedgerGenesis
+  )
 import Ouroboros.Consensus.Shelley.Ledger.Mempool
 import Ouroboros.Consensus.Shelley.Protocol.Abstract
   ( ProtoCrypto
@@ -61,11 +67,19 @@ forgeShelleyBlock
           (SL.hashBlockBody @era body)
           actualBodySize
           protocolVersion
+          commitment
       let blk = mkShelleyBlock $ SL.Block hdr body
       return $
         assert (verifyBlockIntegrity (configSlotsPerKESPeriod $ configConsensus fbConfig) blk) $
           blk
    where
+    (commitment, _) =
+      Commitment.derive
+        (SL.sgNetworkMagic $ shelleyLedgerGenesis $ configLedger fbConfig)
+        fbCurrentSlotNo
+        (tickedShelleyLedgerState fbCurrentTickedLedgerState)
+        body
+        (shelleyStakeRoot $ tickedShelleyLedgerTransition fbCurrentTickedLedgerState)
     protocolVersion = shelleyProtocolVersion $ configBlock fbConfig
 
     body =

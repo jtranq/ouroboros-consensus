@@ -48,6 +48,7 @@ type instance ShelleyProtocolHeader (Praos c) = Header c
 instance PraosCrypto c => ProtocolHeaderSupportsEnvelope (Praos c) where
   pHeaderHash hdr = ShelleyHash $ headerHash hdr
   pHeaderPrevHash (Header body _) = hbPrev body
+  pHeaderCommitment (Header body _) = hbCommitment body
   pHeaderBodyHash (Header body _) = hbBodyHash body
   pHeaderSlot (Header body _) = hbSlotNo body
   pHeaderBlock (Header body _) = hbBlockNo body
@@ -94,7 +95,7 @@ instance PraosCrypto c => ProtocolHeaderSupportsKES (Praos c) where
           currentKesPeriod - startOfKesPeriod
       | otherwise =
           0
-  mkHeader hk cbl il slotNo blockNo prevHash bbHash sz protVer = do
+  mkHeader hk cbl il slotNo blockNo prevHash bbHash sz protVer commitment = do
     PraosFields{praosSignature, praosToSign} <- forgePraosFields hk cbl il mkBhBodyBytes
     pure $ Header praosToSign praosSignature
    where
@@ -116,6 +117,7 @@ instance PraosCrypto c => ProtocolHeaderSupportsKES (Praos c) where
           , hbBodyHash = bbHash
           , hbOCert = praosToSignOCert
           , hbProtVer = protVer
+          , hbCommitment = commitment
           }
 
 instance PraosCrypto c => ProtocolHeaderSupportsProtocol (Praos c) where
