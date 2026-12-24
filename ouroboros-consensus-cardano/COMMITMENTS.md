@@ -24,3 +24,9 @@ Keep zero balances. The timer `replay_ns` covers the complete block loop
 including the same diagnostic outputs in both arms. Snapshot loading is
 outside the loop. Mainnet blocks have no field to validate. Use these
 measurements alongside the separate signed-header experiments.
+
+The `readiness-root` mode uses the same samples, clock and stake cache as
+`readiness-on`. It computes the same transaction digest without constructing
+a trie for opening proofs. Build with the [root-only ledger
+library](https://github.com/jtranq/cardano-ledger/commit/a8b7fab0d7562ef4df1800e7222a1d5aa86bd1ee).
+The `readiness-off` control remains available in the same executable.

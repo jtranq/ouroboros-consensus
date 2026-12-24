@@ -148,8 +148,8 @@ pairReplay network mode start run = do
 -- Both arms write one fixed-width record per block and the same stake
 -- inputs per epoch. Changing the volume of instrumentation between arms
 -- would add filesystem costs to the measured effect of the commitment.
-readiness :: Word64 -> Bool -> (Step Block -> IO a) -> IO a
-readiness network enabled run = do
+readiness :: Word64 -> Maybe ([ByteString] -> ByteString) -> (Step Block -> IO a) -> IO a
+readiness network txDigest run = do
   prefix <- getEnv "CARDANO_COMMITMENT_OUTPUT"
   cache <- newIORef Nothing
   lastEpoch <- newIORef Nothing
@@ -162,17 +162,18 @@ readiness network enabled run = do
               (epoch,pd) = active st
               context = C.Context network slot epoch
           begin <- getMonotonicTimeNSec
-          (!tx,!stake,!root) <- if enabled then do
-            !tx <- evaluate (Pair.txRoot (Pair.transactions (txIds blk)))
-            previous <- readIORef cache
-            let !current = case previous of
-                  Nothing -> Pair.stake epoch (weights pd)
-                  Just old -> Pair.advance old epoch (weights pd)
-                !stake = Pair.stakeRoot current
-                !root = Pair.combine context tx stake
-            writeIORef cache (Just current)
-            pure (tx,stake,root)
-            else pure (zero,zero,zero)
+          (!tx,!stake,!root) <- case txDigest of
+            Nothing -> pure (zero,zero,zero)
+            Just compute -> do
+              !tx <- evaluate (compute (txIds blk))
+              previous <- readIORef cache
+              let !current = case previous of
+                    Nothing -> Pair.stake epoch (weights pd)
+                    Just old -> Pair.advance old epoch (weights pd)
+                  !stake = Pair.stakeRoot current
+                  !root = Pair.combine context tx stake
+              writeIORef cache (Just current)
+              pure (tx,stake,root)
           end <- getMonotonicTimeNSec
           Builder.hPutBuilder samples $
             Builder.word64BE slot <> Builder.word64BE epoch <> Builder.word64BE (end-begin)
@@ -187,8 +188,9 @@ readiness network enabled run = do
                 <> Builder.word32BE (fromIntegral (length rows)) <> foldMap row rows
 
 benchmark :: Word64 -> String -> DB.LedgerDB' IO Block -> (Step Block -> IO a) -> IO a
-benchmark network "readiness-off" _ run = readiness network False run
-benchmark network "readiness-on" _ run = readiness network True run
+benchmark network "readiness-off" _ run = readiness network Nothing run
+benchmark network "readiness-on" _ run = readiness network (Just (Pair.txRoot . Pair.transactions)) run
+benchmark network "readiness-root" _ run = readiness network (Just Pair.transactionRoot) run
 benchmark network mode db run = do
   unless (mode `elem` ["pair-tx","pair-stake","pair-both"]) (fail "unsupported benchmark")
   tip <- IO.atomically $ DB.getVolatileTip db
