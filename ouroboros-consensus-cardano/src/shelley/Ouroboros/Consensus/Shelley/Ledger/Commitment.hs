@@ -50,7 +50,7 @@ derive magic (SlotNo slot) state body cached
  where
   EpochNo epoch = nesEL state
   txs = map (packByteString . Core.txIdTx) (toList (body ^. Core.txSeqBlockBodyL))
-  tx = Pair.txRoot (Pair.transactions txs)
+  tx = Pair.transactionRoot txs
   stake = fromMaybe (distribution epoch (nesPd state)) cached
   digest = Pair.combine (C.Context (fromIntegral magic) slot epoch) tx stake
   root = fromMaybe (error "BLAKE2b-256 digest width") (hashFromBytes digest)
