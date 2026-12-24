@@ -31,6 +31,11 @@ source-repository head
   type: git
   location: https://github.com/IntersectMBO/ouroboros-consensus
 
+flag commitment-bench
+  description: Enable experimental commitments in db-analyser
+  manual: True
+  default: False
+
 flag asserts
   description: Enable assertions
   manual: False
@@ -1771,7 +1776,13 @@ library unstable-cardano-tools
     Cardano.Tools.ImmDBServer.Diffusion
     Cardano.Tools.ImmDBServer.MiniProtocols
 
+  if flag(commitment-bench)
+    build-depends: cardano-commitment-poc, mempack
+  else
+    cpp-options: -DDISABLE_COMMITMENT_BENCH
+
   other-modules:
+    Cardano.Tools.DBAnalyser.Commitments
     Cardano.Api.Key
     Cardano.Api.KeysByron
     Cardano.Api.KeysPraos

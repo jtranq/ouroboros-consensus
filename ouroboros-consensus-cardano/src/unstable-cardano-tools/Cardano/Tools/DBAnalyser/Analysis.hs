@@ -31,6 +31,7 @@ import Cardano.Tools.DBAnalyser.CSV
   ( computeAndWriteLine
   , writeHeaderLine
   )
+import Cardano.Tools.DBAnalyser.Commitments (withCommitments)
 import Cardano.Tools.DBAnalyser.HasAnalysis (HasAnalysis)
 import qualified Cardano.Tools.DBAnalyser.HasAnalysis as HasAnalysis
 import Cardano.Tools.DBAnalyser.Types
@@ -625,15 +626,16 @@ benchmarkLedgerOps mOutfile ledgerAppMode AnalysisEnv{db, registry, startFrom, c
     F.writeMetadata outFileHandle outFormat ledgerAppMode
     F.writeHeader outFileHandle outFormat
 
-    void $
-      processAll
-        db
-        registry
-        ((,) <$> GetBlock <*> GetBlockSize)
-        startFrom
-        limit
-        ()
-        (process initLedger initial outFileHandle outFormat)
+    withCommitments (topLevelConfigBlock cfg) initLedger $ \step ->
+      void $
+        processAll
+          db
+          registry
+          ((,) <$> GetBlock <*> GetBlockSize)
+          startFrom
+          limit
+          ()
+          (process step initLedger initial outFileHandle outFormat)
     pure Nothing
  where
   ccfg = topLevelConfigProtocol cfg
@@ -642,6 +644,7 @@ benchmarkLedgerOps mOutfile ledgerAppMode AnalysisEnv{db, registry, startFrom, c
   FromLedgerState initLedger initial = startFrom
 
   process ::
+    (blk -> LedgerState blk DiffMK -> IO ()) ->
     LedgerDB.LedgerDB' IO blk ->
     LedgerDB.TestInternals' IO blk ->
     IO.Handle ->
@@ -649,7 +652,7 @@ benchmarkLedgerOps mOutfile ledgerAppMode AnalysisEnv{db, registry, startFrom, c
     () ->
     (blk, SizeInBytes) ->
     IO ()
-  process ledgerDB intLedgerDB outFileHandle outFormat _ (blk, sz) = do
+  process step ledgerDB intLedgerDB outFileHandle outFormat _ (blk, sz) = do
     (prevLedgerState, tables) <- LedgerDB.withTipForker ledgerDB $ \frk -> do
       st <- IOLike.atomically $ LedgerDB.forkerGetLedgerState frk
       tbs <- LedgerDB.forkerReadTables frk (getBlockKeySets blk)
@@ -677,6 +680,7 @@ benchmarkLedgerOps mOutfile ledgerAppMode AnalysisEnv{db, registry, startFrom, c
     (!newLedger, tBlkApp) <- time $ applyTheBlock tkLdgrSt'
 
     currentRtsStats <- GC.getRTSStats
+    step blk (prependDiffs tkLdgrSt newLedger)
     let
       currentMinusPrevious :: Num a => (GC.RTSStats -> a) -> a
       currentMinusPrevious f = f currentRtsStats - f prevRtsStats
