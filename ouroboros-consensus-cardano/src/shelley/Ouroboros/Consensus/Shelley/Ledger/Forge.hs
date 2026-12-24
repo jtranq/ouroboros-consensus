@@ -75,6 +75,7 @@ forgeShelleyBlock
    where
     (commitment, _) =
       Commitment.derive
+        "forge"
         (SL.sgNetworkMagic $ shelleyLedgerGenesis $ configLedger fbConfig)
         fbCurrentSlotNo
         (tickedShelleyLedgerState fbCurrentTickedLedgerState)

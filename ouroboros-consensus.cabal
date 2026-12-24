@@ -31,6 +31,11 @@ source-repository head
   type: git
   location: https://github.com/IntersectMBO/ouroboros-consensus
 
+flag commitment-trace
+  description: Emit commitment phase markers in the private node RTS eventlog
+  manual: True
+  default: False
+
 flag commitment-bench
   description: Enable experimental commitments in db-analyser
   manual: True
@@ -1530,6 +1535,8 @@ test-suite consensus-diffusion-test
 
 library cardano
   import: common-lib
+  if flag(commitment-trace)
+    cpp-options: -DCOMMITMENT_TRACE
   visibility: public
   hs-source-dirs:
     ouroboros-consensus-cardano/src/ouroboros-consensus-cardano

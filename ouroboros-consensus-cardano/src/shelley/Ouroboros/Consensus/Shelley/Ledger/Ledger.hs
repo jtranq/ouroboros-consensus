@@ -101,7 +101,6 @@ import qualified Control.Exception as Exception
 import Control.Monad (unless)
 import Control.Monad.Except
 import qualified Control.State.Transition.Extended as STS
-import Data.ByteString (ByteString)
 import Data.Coerce
 import Data.Functor.Identity
 import Data.MemPack
@@ -320,9 +319,9 @@ data ShelleyTransition = ShelleyTransitionInfo
   --    a new protocol version update scheduled on the next epoch boundary,
   --    and notify the HFC that we need to transition into a new era at that
   --    point.
-  , shelleyStakeRoot :: !(Maybe ByteString)
-  -- ^ Derived from nesPd for this branch. Discard at ticks that change the
-  -- epoch. A decoded snapshot recomputes it from its own ledger state.
+  , shelleyStakeRoot :: !(Maybe Commitment.Cache)
+  -- ^ Branch-local active digest and preparation for its direct successor.
+  -- Neither is serialized. Recovery starts cold.
   }
   deriving stock (Show, Generic)
   deriving anyclass NoThunks
@@ -566,7 +565,14 @@ instance ShelleyBasedEra era => IsLedger LedgerState (ShelleyBlock proto era) wh
               -- The voting resets each epoch
               if isNewEpoch ei (shelleyTipSlotNo <$> shelleyLedgerTip) slotNo
                 then
-                  ShelleyTransitionInfo{shelleyAfterVoting = 0, shelleyStakeRoot = Nothing}
+                  ShelleyTransitionInfo
+                    { shelleyAfterVoting = 0
+                    , shelleyStakeRoot =
+                        Commitment.promote
+                          (nesEL shelleyLedgerState)
+                          (nesEL l')
+                          (shelleyStakeRoot shelleyLedgerTransition)
+                    }
                 else
                   shelleyLedgerTransition
           , tickedShelleyLedgerState = l'
@@ -688,6 +694,7 @@ applyHelper f cfg blk stBefore = do
   let SL.Block hdr body = shelleyBlockRaw blk
       (expected, stakeRoot) =
         Commitment.derive
+          "validate"
           (SL.sgNetworkMagic $ shelleyLedgerGenesis cfg)
           (blockSlot blk)
           tickedShelleyLedgerState
@@ -697,7 +704,8 @@ applyHelper f cfg blk stBefore = do
 
   ledgerResult <-
     left ShelleyBodyError $
-      f globals tickedShelleyLedgerState (shelleyBlockRaw blk)
+      Commitment.timed "validate.ledger" (blockSlot blk) $
+        f globals tickedShelleyLedgerState (shelleyBlockRaw blk)
 
   -- A correct KES signature authenticates the producer's claim only.
   -- Compare it with the ticked state before exposing the new ledger version.
@@ -725,7 +733,7 @@ applyHelper f cfg blk stBefore = do
                   newNewEpochState
               , shelleyLedgerTransition =
                   ShelleyTransitionInfo
-                    { shelleyStakeRoot = stakeRoot
+                    { shelleyStakeRoot = Commitment.prepare (blockSlot blk) newNewEpochState stakeRoot
                     , shelleyAfterVoting =
                         -- We count the number of blocks that have been applied after the
                         -- voting deadline has passed.
