@@ -29,6 +29,7 @@ import Cardano.Ledger.BaseTypes (unNonZero)
 import Cardano.Ledger.Coin (unCoin, unCompactCoin)
 import qualified Cardano.Ledger.Commitment as C
 import qualified Cardano.Ledger.Commitment.Storage as Disk
+import qualified Cardano.Ledger.Commitment.Pair as Pair
 import qualified Cardano.Ledger.Core as Core
 import Cardano.Ledger.Keys (KeyHash (..))
 import qualified Cardano.Ledger.Shelley.API as SL
@@ -201,6 +202,46 @@ timed label action = do
 hex :: ByteString -> String
 hex = concatMap (\w -> if w < 16 then '0' : showHex w "" else showHex w "") . B.unpack
 
+-- This experiment never projects ledger tables. Keep the timer separate
+-- from CSV encoding and avoid retaining transaction bodies across blocks.
+pairReplay :: Word64 -> String -> LedgerState Block mk -> (Step Block -> IO a) -> IO a
+pairReplay network mode start run = do
+  csv <- getEnv "CARDANO_COMMITMENT_CSV"
+  let useStake = mode /= "pair-tx"
+      useTx = mode /= "pair-stake"
+      (e0,pd0) = active start
+  initial <- if useStake
+    then Just <$> timed "initial_stake" (evaluate (Pair.stake e0 (weights pd0)))
+    else pure Nothing
+  cache <- newIORef initial
+  withBinaryFile csv WriteMode $ \h -> do
+    B.hPut h "slot,epoch,ns,root,txRoot,stakeRoot\n"
+    run $ \blk st -> do
+      let SlotNo slotNo = blockSlot blk
+          (e,pd) = active st
+          ctx = C.Context network slotNo e
+      begin <- getMonotonicTimeNSec
+      !tx <- if useTx then evaluate (Pair.txRoot (Pair.transactions (txIds blk))) else pure B.empty
+      !stakeHash <- if useStake then do
+        previous <- readIORef cache
+        case previous of
+          Nothing -> fail "missing stake cache"
+          Just old -> do
+            let !current = Pair.advance old e (weights pd)
+            writeIORef cache (Just current)
+            pure $! Pair.stakeRoot current
+        else pure B.empty
+      let !digest = case mode of
+            "pair-tx" -> tx
+            "pair-stake" -> stakeHash
+            _ -> Pair.combine ctx tx stakeHash
+      end <- getMonotonicTimeNSec
+      let field x = x <> Builder.char8 ','
+      Builder.hPutBuilder h $
+        field (Builder.word64Dec slotNo) <> field (Builder.word64Dec e)
+        <> field (Builder.word64Dec (end-begin)) <> field (Builder.byteStringHex digest)
+        <> field (Builder.byteStringHex tx) <> Builder.byteStringHex stakeHash <> Builder.char8 '\n'
+
 benchmark :: Word64 -> String -> DB.LedgerDB' IO Block -> (Step Block -> IO a) -> IO a
 -- Capture the ledger's net changes once to compare index implementations
 -- without including validation, deserialization or the node heap in each run.
@@ -217,6 +258,9 @@ benchmark _ "trace" _ run = do
       Builder.hPutBuilder h $
         Builder.word64BE slot <> Builder.word32BE (fromIntegral (M.size delta))
         <> foldMap record (M.toAscList delta)
+benchmark network mode db run | mode `elem` ["pair-tx","pair-stake","pair-both"] = do
+  tip <- IO.atomically $ DB.getVolatileTip db
+  pairReplay network mode (ledgerState tip) run
 benchmark network mode db run | mode `elem` ["persistent","incremental"] = do
   let policy = if mode == "incremental" then Incremental else Immediate
   directory <- getEnv "CARDANO_COMMITMENT_STORE"

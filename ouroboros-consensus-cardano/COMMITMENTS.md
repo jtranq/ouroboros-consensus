@@ -19,3 +19,9 @@ The POSIX storage experiment adds two combined modes. Set `CARDANO_COMMITMENT_ST
 For a restart, use the same directory and set `CARDANO_COMMITMENT_RESUME` to the known hexadecimal UTxO root at the exact ledger point selected by `--analyse-from`. The index checks the network, slot and block hash and recomputes the UTxO root. Recovery only restores the commitment index. The analyser still needs the underlying Cardano ledger state. The two most recent checkpoints are retained for rollback. The caller must rebuild from a matching ledger state when neither checkpoint applies.
 
 These modes are for offline tests with a dedicated directory. They do not modify block processing in a running node or authenticate a root for a light client.
+
+## Transaction and active stake experiment
+
+Use `--benchmark-ledger-ops` with the in-memory Conway fixture. Leave `CARDANO_COMMITMENT_BENCH` unset for the control. Set it to `pair-tx`, `pair-stake` or `pair-both` and set `CARDANO_COMMITMENT_CSV` to a separate output path to record the enabled components. Each row contains the slot, epoch, elapsed nanoseconds, selected root and the two component roots. Disabled components are blank. Only `pair-both` computes the tagged parent.
+
+The analyser runs the hook after block application and outside the ledger timer. It uses the ledger's ordered transaction IDs and active pool distribution. It builds the first stake tree from the starting tip and replaces it at an epoch change. The hook timer excludes startup and CSV formatting. This forward-only measurement never scans UTxOs. A node that switches forks would also need to restore the stake cache at the intersection.
