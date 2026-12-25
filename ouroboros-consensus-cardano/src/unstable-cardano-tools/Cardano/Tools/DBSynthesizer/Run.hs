@@ -31,9 +31,12 @@ import Control.Tracer
 import Data.Bool (bool)
 import qualified Data.ByteString as BS
 import Data.Functor (($>))
+import Data.IORef
 import qualified Data.Set as Set
+import GHC.Clock (getMonotonicTimeNSec)
 import GHC.Stats (getRTSStatsEnabled)
 import qualified Ouroboros.Consensus.Block.Forging as BlockForging
+import Ouroboros.Consensus.Block.RealPoint (realPointSlot, realPointToPoint)
 import Ouroboros.Consensus.Cardano
   ( ProtocolParamsByron (..)
   , ProtocolParamsShelleyBased (..)
@@ -75,6 +78,7 @@ import qualified Ouroboros.Consensus.Storage.LedgerDB.Forker as Forker
 import Ouroboros.Consensus.Storage.LedgerDB.V2.Backend
 import Ouroboros.Consensus.Storage.LedgerDB.V2.InMemory
 import Ouroboros.Consensus.Util.IOLike (atomically)
+import qualified Ouroboros.Network.AnchoredFragment as AF
 import Ouroboros.Network.Block hiding (GenesisHash)
 import Ouroboros.Network.Point (WithOrigin (..))
 import System.Directory
@@ -225,7 +229,9 @@ synthesize genTxs confOptions shelleyGenesis confDbDir (ProtocolInfo{pInfoConfig
         then do
           putStrLn $ "--> opening ChainDB on file system with mode: " ++ show synthOpenMode
           preOpenChainDB synthOpenMode confDbDir
-          let dbTracer = nullTracer
+          dbTracer <- case synthLimit of
+            ForgeLimitSchedule{} -> validationTracer
+            _ -> pure nullTracer
           ChainDB.withDB (ChainDB.updateTracer dbTracer dbArgs) $ \chainDB -> do
             slotNo <- do
               tip <- atomically (ChainDB.getTipPoint chainDB)
@@ -293,3 +299,32 @@ scheduled dir cfg slot frk initial = do
         let next = prependMempoolDiffs state diff
         next `seq` pure (next, valid : acc)
   reverse . snd <$> foldM apply (initial, []) (map GenTxConway batch)
+
+-- The synthesizer waits for adoption before adding the next block. A
+-- multi-block candidate or a missing trace would invalidate this interval.
+validationTracer :: IO (Tracer IO (ChainDB.TraceEvent (CardanoBlock StandardCrypto)))
+validationTracer = do
+  pending <- newIORef Nothing
+  let observe (ChainDB.TraceAddBlockEvent (ChainDB.AddBlockValidation event)) =
+        case event of
+          ChainDB.UpdateLedgerDbTraceEvent
+            (Forker.StartedPushingBlockToTheLedgerDb _ _ (Forker.Pushing point)) -> do
+              previous <- readIORef pending
+              case previous of
+                Just{} -> fail "overlapping scheduled validation events"
+                Nothing -> do
+                  start <- getMonotonicTimeNSec
+                  writeIORef pending (Just (point, start))
+          ChainDB.ValidCandidate fragment -> do
+            end <- getMonotonicTimeNSec
+            sample <- readIORef pending
+            case sample of
+              Just (point, start)
+                | realPointToPoint point == castPoint (AF.headPoint fragment) -> do
+                    writeIORef pending Nothing
+                    putStrLn $
+                      "validated," ++ show (unSlotNo (realPointSlot point)) ++ "," ++ show (end - start)
+              _ -> fail "unmatched scheduled validation event"
+          _ -> pure ()
+      observe _ = pure ()
+  pure (mkTracer observe)
