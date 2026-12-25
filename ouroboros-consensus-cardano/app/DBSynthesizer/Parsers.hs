@@ -46,6 +46,8 @@ parseForgeOptions =
     <$> strOption (long "schedule" <> metavar "DIRECTORY" <> help "Forge a fixed private Conway workload at 42-slot intervals")
     <*> option auto (long "scheduled-blocks" <> metavar "COUNT")
     <*> switch (long "sample-live" <> help "Force a major GC every 100 blocks for separate residency trials")
+    <*> optional (strOption (long "export-forks" <> metavar "DIRECTORY" <> help "Save scheduled blocks and alternative siblings for replay"))
+      <|> ReplayForks <$> strOption (long "replay-forks" <> metavar "DIRECTORY" <> help "Submit signed private blocks in arrival order without forging")
       <|> ForgeLimitSlot
     <$> parseSlotLimit
       <|> ForgeLimitBlock

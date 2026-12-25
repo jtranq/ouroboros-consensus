@@ -110,8 +110,9 @@ runForge ::
   [BlockForging IO blk] ->
   TopLevelConfig blk ->
   GenTxs blk ->
+  (blk -> IO ()) ->
   IO ForgeResult
-runForge epochSize_ nextSlot opts chainDB blockForging cfg genTxs = do
+runForge epochSize_ nextSlot opts chainDB blockForging cfg genTxs exportBlock = do
   putStrLn $ "--> epoch size: " ++ show epochSize_
   putStrLn $ "--> will process until: " ++ show opts
   endState <- go initialForgeState{currentSlot = nextSlot}
@@ -129,13 +130,22 @@ runForge epochSize_ nextSlot opts chainDB blockForging cfg genTxs = do
     ForgeLimitSlot s -> (s ==) . processed
     ForgeLimitBlock b -> (b ==) . forged
     ForgeLimitEpoch e -> (e ==) . currentEpoch
-    ForgeLimitSchedule _ n _ -> (n ==) . forged
+    ForgeLimitSchedule _ n _ _ -> (n ==) . forged
+    ReplayForks{} -> const True
 
   go :: ForgeState -> IO ForgeState
   go forgeState
     | forgingDone forgeState = pure forgeState
     | ForgeLimitSchedule{} <- opts = do
-        result <- runExceptT (goSlot $ currentSlot forgeState)
+        let slot = currentSlot forgeState
+        result <- runExceptT $ do
+          -- The sibling has the same parent and a distinct signing slot.
+          -- Never submit it to the database used to forge the main path.
+          case opts of
+            ForgeLimitSchedule _ _ _ (Just _) | slot > 0 ->
+              makeBlock True (slot - 1) >>= \(sibling, _, _) -> liftIO (exportBlock sibling)
+            _ -> pure ()
+          goSlot slot
         either fail (const $ go (nextForgeState forgeState True)) result
     | otherwise =
         go . nextForgeState forgeState . isRight
@@ -159,8 +169,8 @@ runForge epochSize_ nextSlot opts chainDB blockForging cfg genTxs = do
   exitEarly' = throwE
   lift = liftIO
 
-  goSlot :: SlotNo -> ExceptT String IO ()
-  goSlot currentSlot = do
+  makeBlock :: Bool -> SlotNo -> ExceptT String IO (blk, Word64, Int)
+  makeBlock emptyBlock currentSlot = do
     -- Figure out which block to connect to
     BlockContext{bcBlockNo, bcPrevPoint} <- do
       eBlkCtx <-
@@ -230,10 +240,9 @@ runForge epochSize_ nextSlot opts chainDB blockForging cfg genTxs = do
       $ \case
         Left{} -> error "Impossible: we are forging on top of a block that the ChainDB cannot create forkers on!"
         Right frk ->
-          genTxs
-            currentSlot
-            frk
-            tickedLedgerState
+          if emptyBlock
+            then pure []
+            else genTxs currentSlot frk tickedLedgerState
 
     let clock = case opts of
           ForgeLimitSchedule{} -> liftIO getMonotonicTimeNSec
@@ -257,7 +266,14 @@ runForge epochSize_ nextSlot opts chainDB blockForging cfg genTxs = do
     case opts of
       ForgeLimitSchedule{} -> liftIO $ evaluate (blockHash newBlock) >> pure ()
       _ -> pure ()
-    signed <- clock
+    pure (newBlock, start, length txs)
+
+  goSlot :: SlotNo -> ExceptT String IO ()
+  goSlot currentSlot = do
+    (newBlock, start, txCount) <- makeBlock False currentSlot
+    signed <- case opts of
+      ForgeLimitSchedule{} -> liftIO getMonotonicTimeNSec
+      _ -> pure 0
 
     -- Add the block to the chain DB (synchronously) and verify adoption
     let noPunish = InvalidBlockPunishment.noPunishment
@@ -268,15 +284,16 @@ runForge epochSize_ nextSlot opts chainDB blockForging cfg genTxs = do
       exitEarly' "block not adopted"
 
     case opts of
-      ForgeLimitSchedule _ total sample -> liftIO $ do
+      ForgeLimitSchedule _ total sample output -> liftIO $ do
         end <- getMonotonicTimeNSec
+        when (isJust output) $ exportBlock newBlock
         let height = unSlotNo currentSlot `div` 42
             collect = sample && ((height + 1) `mod` 100 == 0 || height + 1 == total)
         when collect performMajorGC
         stats <- getRTSStats
         putStrLn $ intercalate "," $
           "scheduled" : map show
-            [ height, unSlotNo currentSlot, fromIntegral (length txs)
+            [ height, unSlotNo currentSlot, fromIntegral txCount
             , signed - start, end - signed, fromIntegral (gcs stats)
             , fromIntegral (major_gcs stats), fromIntegral (gc_elapsed_ns stats)
             , allocated_bytes stats
