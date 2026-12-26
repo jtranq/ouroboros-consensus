@@ -32,14 +32,14 @@ import qualified Cardano.Ledger.Commitment.Pair as Pair
 import qualified Cardano.Ledger.Core as Core
 import Cardano.Ledger.Keys (KeyHash (..))
 import qualified Cardano.Ledger.Shelley.API as SL
-import Cardano.Ledger.Shelley.LedgerState (nesEL, nesPd)
-import Cardano.Ledger.State (IndividualPoolStake (..), PoolDistr (..))
+import Cardano.Ledger.Shelley.LedgerState (esSnapshots, nesEL, nesEs, nesPd)
+import Cardano.Ledger.State (IndividualPoolStake (..), PoolDistr (..), SnapShots (ssStakeMarkPoolDistr))
 import Control.Exception (evaluate)
 import Control.Monad (unless, when)
 import qualified Data.ByteString as B
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Builder as Builder
-import Data.Foldable (toList)
+import Data.Foldable (foldl', toList)
 import Data.IORef
 import qualified Data.Map.Strict as M
 import Data.MemPack (packByteString)
@@ -145,13 +145,51 @@ pairReplay network mode start run = do
         <> field (Builder.word64Dec (end-begin)) <> field (Builder.byteStringHex digest)
         <> field (Builder.byteStringHex tx) <> Builder.byteStringHex stakeHash <> Builder.char8 '\n'
 
+data Replay = Disabled | Tree ([ByteString] -> ByteString) | Encoder
+
+-- A replay visits a single chain. As in the private node, promote the
+-- outgoing mark only when the ledger advances exactly one epoch.
+data Cache = Cache !Word64 !C.Digest !Preparation
+data Preparation = Pending !C.PoolAccumulator | Ready !C.Digest | Unavailable
+
+prepare :: LedgerState Block mk -> Preparation -> Preparation
+prepare (LedgerStateConway st) (Pending acc)
+  | start + budget >= M.size pools = maybe Unavailable Ready (C.finishPools total prefix)
+  | otherwise = Pending prefix
+ where
+  pd = ssStakeMarkPoolDistr (esSnapshots (nesEs (Shelley.shelleyLedgerState st)))
+  pools = unPoolDistr pd
+  total = fromInteger (unCoin (unNonZero (pdTotalActiveStake pd)))
+  start = fromIntegral (C.poolCount acc)
+  budget = 16
+  batch = M.take budget (M.drop start pools)
+  prefix = foldl' C.addPool acc
+    [ (hashToBytes k, unCompactCoin (individualTotalPoolStake p))
+    | (KeyHash k,p) <- M.toAscList batch
+    ]
+prepare _ cached = cached
+
+encodeStake :: LedgerState Block mk -> Word64 -> PoolDistr -> Maybe Cache -> Cache
+encodeStake st epoch pd previous = case previous of
+  Just (Cache e current future) | epoch == e ->
+    Cache e current (prepare st future)
+  Just (Cache e _ (Ready next)) | epoch > e && epoch == e + 1 ->
+    start next
+  Nothing -> start (uncurry C.poolRoot (weights pd))
+  -- A fallback would silently benchmark another algorithm. This mode
+  -- requires a complete run of consecutive epochs after the cold start.
+  _ -> error "missing prepared stake root in consecutive epoch replay"
+ where
+  start digest = Cache epoch digest (prepare st (Pending C.startPools))
+
 -- Both arms write one fixed-width record per block and the same stake
 -- inputs per epoch. Changing the volume of instrumentation between arms
 -- would add filesystem costs to the measured effect of the commitment.
-readiness :: Word64 -> Maybe ([ByteString] -> ByteString) -> (Step Block -> IO a) -> IO a
-readiness network txDigest run = do
+readiness :: Word64 -> Replay -> (Step Block -> IO a) -> IO a
+readiness network mode run = do
   prefix <- getEnv "CARDANO_COMMITMENT_OUTPUT"
   cache <- newIORef Nothing
+  encoder <- newIORef Nothing
   lastEpoch <- newIORef Nothing
   let !zero = B.replicate 32 0
   withBinaryFile (prefix <> ".pools") WriteMode $ \pools ->
@@ -162,9 +200,16 @@ readiness network txDigest run = do
               (epoch,pd) = active st
               context = C.Context network slot epoch
           begin <- getMonotonicTimeNSec
-          (!tx,!stake,!root) <- case txDigest of
-            Nothing -> pure (zero,zero,zero)
-            Just compute -> do
+          (!tx,!stake,!root) <- case mode of
+            Disabled -> pure (zero,zero,zero)
+            Encoder -> do
+              !tx <- evaluate (Pair.transactionRoot (txIds blk))
+              previous <- readIORef encoder
+              let current@(Cache _ stake _) = encodeStake st epoch pd previous
+                  !root = Pair.combine context tx stake
+              writeIORef encoder (Just current)
+              pure (tx,stake,root)
+            Tree compute -> do
               !tx <- evaluate (compute (txIds blk))
               previous <- readIORef cache
               let !current = case previous of
@@ -188,9 +233,10 @@ readiness network txDigest run = do
                 <> Builder.word32BE (fromIntegral (length rows)) <> foldMap row rows
 
 benchmark :: Word64 -> String -> DB.LedgerDB' IO Block -> (Step Block -> IO a) -> IO a
-benchmark network "readiness-off" _ run = readiness network Nothing run
-benchmark network "readiness-on" _ run = readiness network (Just (Pair.txRoot . Pair.transactions)) run
-benchmark network "readiness-root" _ run = readiness network (Just Pair.transactionRoot) run
+benchmark network "readiness-off" _ run = readiness network Disabled run
+benchmark network "readiness-on" _ run = readiness network (Tree (Pair.txRoot . Pair.transactions)) run
+benchmark network "readiness-root" _ run = readiness network (Tree Pair.transactionRoot) run
+benchmark network "readiness-encoder" _ run = readiness network Encoder run
 benchmark network mode db run = do
   unless (mode `elem` ["pair-tx","pair-stake","pair-both"]) (fail "unsupported benchmark")
   tip <- IO.atomically $ DB.getVolatileTip db
