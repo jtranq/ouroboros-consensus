@@ -657,6 +657,9 @@ benchmarkLedgerOps mOutfile ledgerAppMode AnalysisEnv{db, registry, startFrom, c
       st <- IOLike.atomically $ LedgerDB.forkerGetLedgerState frk
       tbs <- LedgerDB.forkerReadTables frk (getBlockKeySets blk)
       pure (st, tbs)
+    -- Fixed-size markers align the sequential CSV rows with concurrent
+    -- GC events. Keep both markers outside the measured ledger interval.
+    Debug.traceEventIO "trial.begin"
     prevRtsStats <- GC.getRTSStats
     let
       -- Compute how many nanoseconds the mutator used from the last
@@ -680,6 +683,7 @@ benchmarkLedgerOps mOutfile ledgerAppMode AnalysisEnv{db, registry, startFrom, c
     (!newLedger, tBlkApp) <- time $ applyTheBlock tkLdgrSt'
 
     currentRtsStats <- GC.getRTSStats
+    Debug.traceEventIO "trial.end"
     step blk (prependDiffs tkLdgrSt newLedger)
     let
       currentMinusPrevious :: Num a => (GC.RTSStats -> a) -> a
