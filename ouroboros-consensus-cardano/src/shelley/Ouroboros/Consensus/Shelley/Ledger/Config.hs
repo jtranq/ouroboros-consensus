@@ -26,7 +26,7 @@ import Cardano.Ledger.Binary (FromCBOR, ToCBOR)
 import qualified Cardano.Ledger.Shelley.API as SL
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Word (Word64)
+import Data.Word (Word32, Word64)
 import GHC.Generics (Generic)
 import NoThunks.Class (NoThunks (..))
 import Ouroboros.Consensus.Block
@@ -96,8 +96,11 @@ mkShelleyBlockConfig protVer genesis blockIssuerVKeys =
   Codec config
 -------------------------------------------------------------------------------}
 
--- | No particular codec configuration is needed for Shelley
-data instance CodecConfig (ShelleyBlock proto era) = ShelleyCodecConfig
+-- | Snapshot reconstruction uses the local network magic. The on-disk bytes
+-- and the wire format are identical for both configurations.
+data instance CodecConfig (ShelleyBlock proto era)
+  = ShelleyCodecConfig
+  | ShelleySnapshotConfig !Word32
   deriving (Generic, NoThunks)
 
 {-------------------------------------------------------------------------------

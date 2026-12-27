@@ -861,7 +861,7 @@ protocolInfoCardano (SomeHasFS hasFS) paramsCardano
             Shelley.ShelleyCodecConfig
             Shelley.ShelleyCodecConfig
             Shelley.ShelleyCodecConfig
-            Shelley.ShelleyCodecConfig
+            (Shelley.ShelleySnapshotConfig $ SL.sgNetworkMagic genesisShelley)
             Shelley.ShelleyCodecConfig
       , topLevelConfigStorage =
           CardanoStorageConfig
@@ -940,11 +940,13 @@ protocolInfoCardano (SomeHasFS hasFS) paramsCardano
           hasFS
           tcfg
           (Shelley.shelleyLedgerState stowed)
-      pure . Flip . unstowLedgerTables $
-        stowed
-          { Shelley.shelleyLedgerState =
-              seedInitialStakeSnapshots initialLeiosMaxKeyAge trigger newNES
-          }
+      let seeded =
+            stowed
+              { Shelley.shelleyLedgerState =
+                  seedInitialStakeSnapshots initialLeiosMaxKeyAge trigger newNES
+              }
+      primed <- pure $! Shelley.primeShelleyStakeRoot (SL.sgNetworkMagic genesisShelley) seeded
+      pure . Flip $ unstowLedgerTables primed
 
     shelleyTcfgs :: NP WrapTransitionConfig (CardanoShelleyEras c)
     shelleyTcfgs =

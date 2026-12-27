@@ -683,6 +683,7 @@ translateLedgerStateBabbageToConwayWrapper =
     TranslateLedgerState
       { translateLedgerStateWith = \_epochNo ->
           noNewTickingDiffs
+            . primeShelleyStakeRoot (SL.sgNetworkMagic $ shelleyLedgerGenesis $ unwrapLedgerConfig cfgConway)
             . unFlip
             . unComp
             . SL.translateEra' (getConwayTranslationContext cfgConway)

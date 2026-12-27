@@ -30,6 +30,7 @@ module Ouroboros.Consensus.Shelley.Ledger.Ledger
   , ShelleyTransition (..)
   , Ticked (..)
   , castShelleyTip
+  , primeShelleyStakeRoot
   , shelleyLedgerTipPoint
   , shelleyTipToPoint
 
@@ -321,7 +322,7 @@ data ShelleyTransition = ShelleyTransitionInfo
   --    point.
   , shelleyStakeRoot :: !(Maybe Commitment.Cache)
   -- ^ Branch-local active digest and preparation for its direct successor.
-  -- Neither is serialized. Recovery starts cold.
+  -- Neither is serialized. Restore the active digest from the recovered ledger.
   }
   deriving stock (Show, Generic)
   deriving anyclass NoThunks
@@ -329,6 +330,21 @@ data ShelleyTransition = ShelleyTransitionInfo
 -- A cold cache after snapshot recovery represents the same ledger state.
 instance Eq ShelleyTransition where
   a == b = shelleyAfterVoting a == shelleyAfterVoting b
+
+-- Replace any prior cache, even when the epoch matches. Genesis injection and
+-- snapshot recovery can supply different distributions for the same epoch.
+primeShelleyStakeRoot ::
+  ShelleyBasedEra era =>
+  Word32 ->
+  LedgerState (ShelleyBlock proto era) mk ->
+  LedgerState (ShelleyBlock proto era) mk
+primeShelleyStakeRoot magic st =
+  st
+    { shelleyLedgerTransition =
+        (shelleyLedgerTransition st)
+          { shelleyStakeRoot = Commitment.prime magic (shelleyLedgerState st)
+          }
+    }
 
 shelleyLedgerTipPoint ::
   LedgerState (ShelleyBlock proto era) mk ->

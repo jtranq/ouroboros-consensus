@@ -9,6 +9,7 @@ module Ouroboros.Consensus.Shelley.Ledger.Commitment
   , Root
   , derive
   , prepare
+  , prime
   , promote
   ) where
 
@@ -54,7 +55,7 @@ data Cache = Cache !EpochNo !C.Digest !Preparation
 data Preparation = Pending !C.PoolAccumulator | Ready !C.Digest | Unavailable
   deriving (Show, Generic, NoThunks)
 
--- A forecast, skipped transition or cold snapshot cannot supply this root.
+-- Only a complete prefix for the immediate successor can cross a boundary.
 promote :: EpochNo -> EpochNo -> Maybe Cache -> Maybe Cache
 promote previous current (Just (Cache source _ (Ready digest)))
   | source == previous, current > previous, current == succ previous =
@@ -87,6 +88,22 @@ prepare state (Just (Cache epoch active (Pending acc)))
     | otherwise = Pending prefix
 prepare _ cached = cached
 
+-- Bootstrap and recovery must use the actual branch's active distribution.
+-- Empty transitional states need no digest until the ledger can elect a pool.
+prime :: forall era. ShelleyBasedEra era => Word32 -> NewEpochState era -> Maybe Cache
+prime magic state
+  | magic /= 20261224 = Nothing
+  | typeRep (Proxy @era) /= typeRep (Proxy @ConwayEra) = Nothing
+  | otherwise = activeCache state
+
+activeCache :: NewEpochState era -> Maybe Cache
+activeCache state = do
+  let pd = nesPd state
+      add acc (KeyHash k) p =
+        C.addPool acc (hashToBytes k, unCompactCoin (individualTotalPoolStake p))
+  digest <- C.finishPools (total pd) (Map.foldlWithKey' add C.startPools (unPoolDistr pd))
+  Just $! Cache (nesEL state) digest (Pending C.startPools)
+
 derive ::
   forall era.
   ShelleyBasedEra era =>
@@ -106,12 +123,7 @@ derive magic (SlotNo slot) state body cached
   tx = Pair.transactionRoot txs
   cache = case cached of
     Just c@(Cache e _ _) | e == current -> c
-    _ -> Cache current (distribution (nesPd state)) (Pending C.startPools)
+    _ -> fromMaybe (error "inconsistent active stake") (activeCache state)
   Cache _ stake _ = cache
   digest = Pair.combine (C.Context (fromIntegral magic) slot epoch) tx stake
   root = fromMaybe (error "BLAKE2b-256 digest width") (hashFromBytes digest)
-  distribution pd =
-    C.poolRoot (total pd)
-      [ (hashToBytes k, unCompactCoin (individualTotalPoolStake p))
-      | (KeyHash k, p) <- Map.toAscList (unPoolDistr pd)
-      ]

@@ -94,7 +94,10 @@ instance
   ShelleyCompatible proto era =>
   DecodeDisk (ShelleyBlock proto era) (LedgerState (ShelleyBlock proto era) EmptyMK)
   where
-  decodeDisk _ = decodeShelleyLedgerState
+  decodeDisk ShelleyCodecConfig = decodeShelleyLedgerState
+  decodeDisk (ShelleySnapshotConfig magic) = do
+    st <- decodeShelleyLedgerState
+    pure $! primeShelleyStakeRoot magic st
 
 -- | @'ChainDepState' ('BlockProtocol' ('ShelleyBlock' era))@
 instance ShelleyCompatible proto era => EncodeDisk (ShelleyBlock proto era) TPraosState where
