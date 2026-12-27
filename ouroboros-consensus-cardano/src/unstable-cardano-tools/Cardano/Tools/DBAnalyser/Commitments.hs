@@ -1,6 +1,7 @@
 {-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE CPP #-}
 {-# LANGUAGE GADTs #-}
+{-# LANGUAGE DataKinds #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
@@ -24,13 +25,15 @@ withCommitments _ _ run = do
     Nothing -> run (\_ _ -> pure ())
     Just _ -> fail "rebuild db-analyser with -fcommitment-bench"
 #else
-import Cardano.Crypto.Hash (hashToBytes)
+import Cardano.Crypto.Hash (hashToBytes, hashToBytesShort)
 import Cardano.Ledger.BaseTypes (unNonZero)
 import Cardano.Ledger.Coin (unCoin, unCompactCoin)
 import qualified Cardano.Ledger.Commitment as C
 import qualified Cardano.Ledger.Commitment.Pair as Pair
 import qualified Cardano.Ledger.Core as Core
-import Cardano.Ledger.Keys (KeyHash (..))
+import Cardano.Ledger.Hashes (extractHash)
+import Cardano.Ledger.TxIn (TxId (..))
+import Cardano.Ledger.Keys (KeyHash (..), KeyRole (StakePool))
 import qualified Cardano.Ledger.Shelley.API as SL
 import Cardano.Ledger.Shelley.LedgerState (esSnapshots, nesEL, nesEs, nesPd)
 import Cardano.Ledger.State (IndividualPoolStake (..), PoolDistr (..), SnapShots (ssStakeMarkPoolDistr))
@@ -39,10 +42,9 @@ import Control.Monad (unless, when)
 import qualified Data.ByteString as B
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Builder as Builder
-import Data.Foldable (foldl', toList)
+import Data.Foldable (toList)
 import Data.IORef
 import qualified Data.Map.Strict as M
-import Data.MemPack (packByteString)
 import Data.Typeable (Typeable, eqT)
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
@@ -94,7 +96,7 @@ weights pd =
 
 txIds :: Block -> [ByteString]
 txIds (BlockConway b) = case Shelley.shelleyBlockRaw b of
-  SL.Block _ body -> map (packByteString . Core.txIdTx) (toList (body ^. Core.txSeqBlockBodyL))
+  SL.Block _ body -> map (hashToBytes . extractHash . unTxId . Core.txIdTx) (toList (body ^. Core.txSeqBlockBodyL))
 txIds _ = error "commitment replay requires Conway blocks"
 
 timed :: String -> IO a -> IO a
@@ -163,11 +165,22 @@ prepare (LedgerStateConway st) (Pending acc)
   start = fromIntegral (C.poolCount acc)
   budget = 16
   batch = M.take budget (M.drop start pools)
-  prefix = foldl' C.addPool acc
-    [ (hashToBytes k, unCompactCoin (individualTotalPoolStake p))
-    | (KeyHash k,p) <- M.toAscList batch
-    ]
+  prefix = M.foldlWithKey' addWeight acc batch
 prepare _ cached = cached
+
+-- Mirror the private validator's fold while keeping the historical
+-- snapshot decoder and validation path unchanged.
+addWeight :: C.PoolAccumulator -> KeyHash StakePool -> IndividualPoolStake -> C.PoolAccumulator
+addWeight acc (KeyHash k) p =
+  C.addPoolShort acc (hashToBytesShort k) (unCompactCoin (individualTotalPoolStake p))
+
+activeRoot :: PoolDistr -> C.Digest
+activeRoot pd =
+  case C.finishPools total (M.foldlWithKey' addWeight C.startPools (unPoolDistr pd)) of
+    Just digest -> digest
+    Nothing -> error "invalid active pool distribution"
+ where
+  total = fromInteger (unCoin (unNonZero (pdTotalActiveStake pd)))
 
 encodeStake :: LedgerState Block mk -> Word64 -> PoolDistr -> Maybe Cache -> Cache
 encodeStake st epoch pd previous = case previous of
@@ -175,7 +188,7 @@ encodeStake st epoch pd previous = case previous of
     Cache e current (prepare st future)
   Just (Cache e _ (Ready next)) | epoch > e && epoch == e + 1 ->
     start next
-  Nothing -> start (uncurry C.poolRoot (weights pd))
+  Nothing -> start (activeRoot pd)
   -- A fallback would silently benchmark another algorithm. This mode
   -- requires a complete run of consecutive epochs after the cold start.
   _ -> error "missing prepared stake root in consecutive epoch replay"
