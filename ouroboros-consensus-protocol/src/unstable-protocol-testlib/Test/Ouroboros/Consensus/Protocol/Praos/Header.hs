@@ -447,6 +447,7 @@ genHeaderBody context = do
   hbBodyHash <- genHash
   (hbOCert, kesPeriod) <- genCert hbSlotNo context
   let hbProtVer = protocolVersionZero
+      hbCommitment = Nothing
       headerBody = HeaderBody{..}
   pure $ (headerBody, kesPeriod)
  where

@@ -148,6 +148,7 @@ instance
           , Praos.hbBodySize = SL.bsize bhBody
           , Praos.hbBodyHash = SL.bhash bhBody
           , Praos.hbOCert = SL.bheaderOCert bhBody
+          , Praos.hbCommitment = Nothing
           , Praos.hbProtVer = SL.bprotver bhBody
           }
       hSig = coerce bhSig
@@ -294,7 +295,7 @@ instance CanMock proto era => Arbitrary (ShelleyTip proto era) where
       <*> arbitrary
 
 instance Arbitrary ShelleyTransition where
-  arbitrary = ShelleyTransitionInfo <$> arbitrary
+  arbitrary = ShelleyTransitionInfo <$> arbitrary <*> pure Nothing
 
 instance
   (Arbitrary (InstantStake era), CanMock proto era) =>

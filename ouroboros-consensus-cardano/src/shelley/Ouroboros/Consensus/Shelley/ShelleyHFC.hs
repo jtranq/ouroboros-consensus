@@ -206,7 +206,7 @@ shelleyTransition
       . Shelley.Inspect.pparamsUpdate
       $ state
    where
-    ShelleyTransitionInfo{..} = shelleyLedgerTransition state
+    ShelleyTransitionInfo{shelleyAfterVoting = shelleyAfterVoting} = shelleyLedgerTransition state
 
     -- 'shelleyLedgerConfig' contains a dummy 'EpochInfo' but this does not
     -- matter for extracting the genesis config
@@ -377,7 +377,7 @@ instance
           ShelleyLedgerState
             { shelleyLedgerTip = tip'
             , shelleyLedgerState = state'
-            , shelleyLedgerTransition = ShelleyTransitionInfo 0
+            , shelleyLedgerTransition = ShelleyTransitionInfo 0 Nothing
             , shelleyLedgerTables = translateShelleyTables tables
             }
 

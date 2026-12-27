@@ -297,7 +297,7 @@ protocolInfoTPraosShelleyBased
           ShelleyLedgerState
             { shelleyLedgerTip = Origin
             , shelleyLedgerState = injected
-            , shelleyLedgerTransition = ShelleyTransitionInfo{shelleyAfterVoting = 0}
+            , shelleyLedgerTransition = ShelleyTransitionInfo{shelleyAfterVoting = 0, shelleyStakeRoot = Nothing}
             , shelleyLedgerTables = emptyLedgerTables
             }
 
