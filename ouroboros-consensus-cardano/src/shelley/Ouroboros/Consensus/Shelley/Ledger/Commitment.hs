@@ -10,6 +10,7 @@ module Ouroboros.Consensus.Shelley.Ledger.Commitment
   , derive
   , prepare
   , prime
+  , timed
   , promote
   ) where
 
@@ -33,6 +34,7 @@ import Cardano.Ledger.State
   )
 import Cardano.Protocol.Praos.BlockHeader (CommitmentRoot)
 import Cardano.Slotting.Slot (EpochNo (..), SlotNo (..))
+import qualified Data.ByteString as BS
 import Data.Foldable (foldl', toList)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
@@ -40,6 +42,8 @@ import Data.MemPack (packByteString)
 import Data.Proxy (Proxy (..))
 import Data.Typeable (typeRep)
 import Data.Word (Word32, Word64)
+import Debug.Trace (traceEvent)
+import GHC.Exts (lazy)
 import GHC.Generics (Generic)
 import Lens.Micro ((^.))
 import NoThunks.Class (NoThunks)
@@ -55,6 +59,16 @@ data Cache = Cache !EpochNo !C.Digest !Preparation
 data Preparation = Pending !C.PoolAccumulator | Ready !C.Digest | Unavailable
   deriving (Show, Generic, NoThunks)
 
+-- The benchmark reads these markers and GC boundaries on the same RTS
+-- clock. Delay demand until the first marker and share the forced result.
+{-# NOINLINE timed #-}
+timed :: String -> SlotNo -> a -> a
+timed label (SlotNo slot) x =
+  traceEvent ("cc begin " ++ name) (result `seq` traceEvent ("cc end " ++ name) result)
+ where
+  result = lazy x
+  name = label ++ " " ++ show slot
+
 -- Only a complete prefix for the immediate successor can cross a boundary.
 promote :: EpochNo -> EpochNo -> Maybe Cache -> Maybe Cache
 promote previous current (Just (Cache source _ (Ready digest)))
@@ -67,9 +81,9 @@ total = fromInteger . unCoin . unNonZero . pdTotalActiveStake
 
 -- Conway NEWEPOCH assigns the outgoing mark distribution to nesPd. Spend
 -- a bounded amount of work after validation, never during speculative ticks.
-prepare :: NewEpochState era -> Maybe Cache -> Maybe Cache
-prepare state (Just (Cache epoch active (Pending acc)))
-  | epoch == nesEL state = Just $! Cache epoch active step
+prepare :: SlotNo -> NewEpochState era -> Maybe Cache -> Maybe Cache
+prepare sn state (Just (Cache epoch active (Pending acc)))
+  | epoch == nesEL state = Just $! timed label sn (Cache epoch active step)
  where
   pd = ssStakeMarkPoolDistr (esSnapshots (nesEs state))
   pools = unPoolDistr pd
@@ -81,18 +95,19 @@ prepare state (Just (Cache epoch active (Pending acc)))
     | (KeyHash k, p) <- Map.toAscList batch
     ]
   done = start + budget >= Map.size pools
+  label = if done then "prepare.complete" else "prepare.partial"
   step
     -- A zero active stake uses a nonzero denominator in the ledger.
     -- Never reject a valid current block because a future root is unavailable.
     | done = maybe Unavailable Ready (C.finishPools (total pd) prefix)
     | otherwise = Pending prefix
-prepare _ cached = cached
+prepare _ _ cached = cached
 
 -- Bootstrap and recovery must use the actual branch's active distribution.
 -- Empty transitional states need no digest until the ledger can elect a pool.
 prime :: forall era. ShelleyBasedEra era => Word32 -> NewEpochState era -> Maybe Cache
 prime magic state
-  | magic /= 20261224 = Nothing
+  | magic `notElem` [20261224, 20261227] = Nothing
   | typeRep (Proxy @era) /= typeRep (Proxy @ConwayEra) = Nothing
   | otherwise = activeCache state
 
@@ -107,23 +122,35 @@ activeCache state = do
 derive ::
   forall era.
   ShelleyBasedEra era =>
+  String ->
   Word32 ->
   SlotNo ->
   NewEpochState era ->
   Core.BlockBody era ->
   Maybe Cache ->
   (Maybe Root, Maybe Cache)
-derive magic (SlotNo slot) state body cached
-  | magic /= 20261224 = (Nothing, Nothing)
+derive role magic sn@(SlotNo slot) state body cached
+  | magic `notElem` [20261224, 20261226, 20261227] = (Nothing, Nothing)
   | typeRep (Proxy @era) /= typeRep (Proxy @ConwayEra) = (Nothing, Nothing)
-  | otherwise = (Just root, Just cache)
+  | otherwise = (Just root, if useStake then Just cache else Nothing)
  where
+  -- The two component controls have separate private genesis configurations.
+  -- They retain header width and the same parent computation.
+  useStake = magic /= 20261226
+  zero = BS.replicate 32 0
+  measure part = timed (role ++ "." ++ part) sn
   current@(EpochNo epoch) = nesEL state
   txs = map (packByteString . Core.txIdTx) (toList (body ^. Core.txSeqBlockBodyL))
-  tx = Pair.transactionRoot txs
+  tx
+    | magic == 20261227 = zero
+    | otherwise = measure "tx" (Pair.transactionRoot txs)
   cache = case cached of
-    Just c@(Cache e _ _) | e == current -> c
-    _ -> fromMaybe (error "inconsistent active stake") (activeCache state)
-  Cache _ stake _ = cache
-  digest = Pair.combine (C.Context (fromIntegral magic) slot epoch) tx stake
+    Just c@(Cache e _ _) | e == current -> measure "hit" c
+    _ -> measure "miss" (fromMaybe (error "inconsistent active stake") (activeCache state))
+  stake
+    | useStake = case cache of Cache _ d _ -> d
+    | otherwise = zero
+  digest =
+    tx `seq` stake `seq`
+      measure "combine" (Pair.combine (C.Context (fromIntegral magic) slot epoch) tx stake)
   root = fromMaybe (error "BLAKE2b-256 digest width") (hashFromBytes digest)

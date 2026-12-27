@@ -709,7 +709,7 @@ applyHelper f cfg blk stBefore = do
 
   let SL.Block hdr body = shelleyBlockRaw blk
       (expected, stakeRoot) =
-        Commitment.derive
+        Commitment.derive "validate"
           (SL.sgNetworkMagic $ shelleyLedgerGenesis cfg)
           (blockSlot blk)
           tickedShelleyLedgerState
@@ -719,7 +719,8 @@ applyHelper f cfg blk stBefore = do
 
   ledgerResult <-
     left ShelleyBodyError $
-      f globals tickedShelleyLedgerState (shelleyBlockRaw blk)
+      Commitment.timed "validate.ledger" (blockSlot blk) $
+        f globals tickedShelleyLedgerState (shelleyBlockRaw blk)
 
   -- A correct KES signature authenticates the producer's claim only.
   -- Compare it with the ticked state before exposing the new ledger version.
@@ -747,7 +748,7 @@ applyHelper f cfg blk stBefore = do
                   newNewEpochState
               , shelleyLedgerTransition =
                   ShelleyTransitionInfo
-                    { shelleyStakeRoot = Commitment.prepare newNewEpochState stakeRoot
+                    { shelleyStakeRoot = Commitment.prepare (blockSlot blk) newNewEpochState stakeRoot
                     , shelleyAfterVoting =
                         -- We count the number of blocks that have been applied after the
                         -- voting deadline has passed.
