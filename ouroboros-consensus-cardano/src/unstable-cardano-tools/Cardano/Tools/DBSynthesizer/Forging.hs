@@ -26,6 +26,7 @@ import Data.Maybe (fromJust, isJust)
 import Data.Proxy
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
+import GHC.Conc (getAllocationCounter)
 import GHC.Stats
 import Ouroboros.Consensus.Block.Abstract as Block
 import Ouroboros.Consensus.Block.Forging as Block
@@ -238,6 +239,11 @@ runForge epochSize_ nextSlot opts chainDB blockForging cfg genTxs = do
     let clock = case opts of
           ForgeLimitSchedule{} -> liftIO getMonotonicTimeNSec
           _ -> pure 0
+    -- The per-thread counter includes allocations since the most recent GC.
+    -- RTS collection counts cover the whole process over a slightly wider interval.
+    before <- case opts of
+      ForgeLimitSchedule{} -> liftIO $ Just <$> ((,) <$> getRTSStats <*> getAllocationCounter)
+      _ -> pure Nothing
     start <- clock
     newBlock <-
       lift $
@@ -258,6 +264,17 @@ runForge epochSize_ nextSlot opts chainDB blockForging cfg genTxs = do
       ForgeLimitSchedule{} -> liftIO $ evaluate (blockHash newBlock) >> pure ()
       _ -> pure ()
     signed <- clock
+    interval <- case before of
+      Nothing -> pure []
+      Just (stats0, budget) -> liftIO $ do
+        remaining <- getAllocationCounter
+        stats1 <- getRTSStats
+        pure
+          [ fromIntegral (budget - remaining)
+          , fromIntegral (gcs stats1 - gcs stats0)
+          , fromIntegral (major_gcs stats1 - major_gcs stats0)
+          , fromIntegral (gc_elapsed_ns stats1 - gc_elapsed_ns stats0)
+          ]
 
     -- Add the block to the chain DB (synchronously) and verify adoption
     let noPunish = InvalidBlockPunishment.noPunishment
@@ -274,6 +291,8 @@ runForge epochSize_ nextSlot opts chainDB blockForging cfg genTxs = do
             collect = sample && ((height + 1) `mod` 100 == 0 || height + 1 == total)
         when collect performMajorGC
         stats <- getRTSStats
+        putStrLn $ intercalate "," $
+          "forge-stats" : map show (height : interval)
         putStrLn $ intercalate "," $
           "scheduled" : map show
             [ height, unSlotNo currentSlot, fromIntegral (length txs)
