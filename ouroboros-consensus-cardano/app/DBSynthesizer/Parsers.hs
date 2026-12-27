@@ -42,7 +42,11 @@ parseDBSynthesizerOptions =
 
 parseForgeOptions :: Parser ForgeLimit
 parseForgeOptions =
-  ForgeLimitSlot
+  ForgeLimitSchedule
+    <$> strOption (long "schedule" <> metavar "DIRECTORY" <> help "Forge a fixed private Conway workload at 42-slot intervals")
+    <*> option auto (long "scheduled-blocks" <> metavar "COUNT")
+    <*> switch (long "sample-live" <> help "Force a major GC every 100 blocks for separate residency trials")
+      <|> ForgeLimitSlot
     <$> parseSlotLimit
       <|> ForgeLimitBlock
     <$> parseBlockLimit

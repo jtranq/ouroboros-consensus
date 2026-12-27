@@ -7,6 +7,7 @@ data ForgeLimit
   = ForgeLimitBlock !Word64
   | ForgeLimitSlot !SlotNo
   | ForgeLimitEpoch !Word64
+  | ForgeLimitSchedule !FilePath !Word64 !Bool
   deriving (Eq, Show)
 
 newtype ForgeResult = ForgeResult {resultForged :: Int}

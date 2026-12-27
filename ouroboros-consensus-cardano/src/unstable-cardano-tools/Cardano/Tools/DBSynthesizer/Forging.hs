@@ -13,6 +13,7 @@ import Cardano.Tools.DBSynthesizer.Types
   ( ForgeLimit (..)
   , ForgeResult (..)
   )
+import Control.Exception (evaluate)
 import Control.Monad (when)
 import Control.Monad.Except (runExcept)
 import Control.Monad.IO.Class (liftIO)
@@ -20,9 +21,12 @@ import qualified Control.Monad.Trans.Class as Trans
 import Control.Monad.Trans.Except (ExceptT (..), runExceptT, throwE)
 import Control.Tracer as Trace (nullTracer)
 import Data.Either (isRight)
+import Data.List (intercalate)
 import Data.Maybe (fromJust, isJust)
 import Data.Proxy
 import Data.Word (Word64)
+import GHC.Clock (getMonotonicTimeNSec)
+import GHC.Stats
 import Ouroboros.Consensus.Block.Abstract as Block
 import Ouroboros.Consensus.Block.Forging as Block
   ( BlockForging (..)
@@ -73,6 +77,7 @@ import Ouroboros.Network.AnchoredFragment as AF
   , headPoint
   )
 import Ouroboros.Network.Protocol.LocalStateQuery.Type
+import System.Mem (performMajorGC)
 
 data ForgeState
   = ForgeState
@@ -124,10 +129,14 @@ runForge epochSize_ nextSlot opts chainDB blockForging cfg genTxs = do
     ForgeLimitSlot s -> (s ==) . processed
     ForgeLimitBlock b -> (b ==) . forged
     ForgeLimitEpoch e -> (e ==) . currentEpoch
+    ForgeLimitSchedule _ n _ -> (n ==) . forged
 
   go :: ForgeState -> IO ForgeState
   go forgeState
     | forgingDone forgeState = pure forgeState
+    | ForgeLimitSchedule{} <- opts = do
+        result <- runExceptT (goSlot $ currentSlot forgeState)
+        either fail (const $ go (nextForgeState forgeState True)) result
     | otherwise =
         go . nextForgeState forgeState . isRight
           =<< runExceptT (goSlot $ currentSlot forgeState)
@@ -135,7 +144,9 @@ runForge epochSize_ nextSlot opts chainDB blockForging cfg genTxs = do
   nextForgeState :: ForgeState -> Bool -> ForgeState
   nextForgeState ForgeState{currentSlot, forged, currentEpoch, processed} didForge =
     ForgeState
-      { currentSlot = currentSlot + 1
+      { currentSlot = currentSlot + case opts of
+          ForgeLimitSchedule{} -> 42
+          _ -> 1
       , forged = forged + if didForge then 1 else 0
       , currentEpoch = epoch'
       , processed = processed'
@@ -224,7 +235,10 @@ runForge epochSize_ nextSlot opts chainDB blockForging cfg genTxs = do
             frk
             tickedLedgerState
 
-    -- Actually produce the block
+    let clock = case opts of
+          ForgeLimitSchedule{} -> liftIO getMonotonicTimeNSec
+          _ -> pure 0
+    start <- clock
     newBlock <-
       lift $
         Block.forgeBlock
@@ -239,6 +253,12 @@ runForge epochSize_ nextSlot opts chainDB blockForging cfg genTxs = do
             , Block.fbIsLeader = proof
             }
 
+    -- Force the signed header hash before charging time to ChainDB.
+    case opts of
+      ForgeLimitSchedule{} -> liftIO $ evaluate (blockHash newBlock) >> pure ()
+      _ -> pure ()
+    signed <- clock
+
     -- Add the block to the chain DB (synchronously) and verify adoption
     let noPunish = InvalidBlockPunishment.noPunishment
     result <- lift $ ChainDB.addBlockAsync chainDB noPunish newBlock
@@ -246,6 +266,27 @@ runForge epochSize_ nextSlot opts chainDB blockForging cfg genTxs = do
 
     when (mbCurTip /= SuccesfullyAddedBlock (blockPoint newBlock)) $
       exitEarly' "block not adopted"
+
+    case opts of
+      ForgeLimitSchedule _ total sample -> liftIO $ do
+        end <- getMonotonicTimeNSec
+        let height = unSlotNo currentSlot `div` 42
+            collect = sample && ((height + 1) `mod` 100 == 0 || height + 1 == total)
+        when collect performMajorGC
+        stats <- getRTSStats
+        putStrLn $ intercalate "," $
+          "scheduled" : map show
+            [ height, unSlotNo currentSlot, fromIntegral (length txs)
+            , signed - start, end - signed, fromIntegral (gcs stats)
+            , fromIntegral (major_gcs stats), fromIntegral (gc_elapsed_ns stats)
+            , allocated_bytes stats
+            , if collect then gcdetails_live_bytes (gc stats) else 0
+            , if collect then gcdetails_mem_in_use_bytes (gc stats) else 0
+            , if collect then gcdetails_large_objects_bytes (gc stats) else 0
+            , if collect then gcdetails_slop_bytes (gc stats) else 0
+            , if collect then gcdetails_block_fragmentation_bytes (gc stats) else 0
+            ]
+      _ -> pure ()
 
 -- | Context required to forge a block
 data BlockContext blk = BlockContext

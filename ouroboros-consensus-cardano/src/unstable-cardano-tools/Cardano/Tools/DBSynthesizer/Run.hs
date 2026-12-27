@@ -10,6 +10,7 @@ module Cardano.Tools.DBSynthesizer.Run
 
 import qualified Cardano.Configuration as Cfg
 import qualified Cardano.Configuration.CliArgs as CLI
+import qualified Cardano.Ledger.Binary.Plain as Plain
 import Cardano.Tools.Config
   ( mkHardForkTriggers
   , mkInitialNonce
@@ -23,13 +24,19 @@ import Cardano.Tools.Credentials (LeaderCredentials)
 import qualified Cardano.Tools.Credentials as Creds
 import Cardano.Tools.DBSynthesizer.Forging
 import Cardano.Tools.DBSynthesizer.Types
-import Control.Monad (filterM)
+import Control.Monad (filterM, foldM, unless)
+import Control.Monad.Except (runExcept)
 import Control.ResourceRegistry
 import Control.Tracer
 import Data.Bool (bool)
+import qualified Data.ByteString as BS
 import Data.Functor (($>))
+import Data.IORef
 import qualified Data.Set as Set
+import GHC.Clock (getMonotonicTimeNSec)
+import GHC.Stats (getRTSStatsEnabled)
 import qualified Ouroboros.Consensus.Block.Forging as BlockForging
+import Ouroboros.Consensus.Block.RealPoint (realPointSlot, realPointToPoint)
 import Ouroboros.Consensus.Cardano
   ( ProtocolParamsByron (..)
   , ProtocolParamsShelleyBased (..)
@@ -44,8 +51,13 @@ import Ouroboros.Consensus.Cardano.Node
   )
 import Ouroboros.Consensus.Config
   ( TopLevelConfig
+  , configLedger
   , configStorage
   , emptyCheckpointsMap
+  )
+import Ouroboros.Consensus.Ledger.SupportsMempool
+  ( LedgerSupportsMempool (..)
+  , WhetherToIntervene (DoNotIntervene)
   )
 import qualified Ouroboros.Consensus.Node as Node (stdMkChainDbHasFS)
 import qualified Ouroboros.Consensus.Node.InitStorage as Node
@@ -62,9 +74,11 @@ import qualified Ouroboros.Consensus.Storage.ChainDB as ChainDB (getTipPoint)
 import qualified Ouroboros.Consensus.Storage.ChainDB.Impl as ChainDB
 import qualified Ouroboros.Consensus.Storage.ChainDB.Impl.Args as ChainDB
 import qualified Ouroboros.Consensus.Storage.LedgerDB as LedgerDB
+import qualified Ouroboros.Consensus.Storage.LedgerDB.Forker as Forker
 import Ouroboros.Consensus.Storage.LedgerDB.V2.Backend
 import Ouroboros.Consensus.Storage.LedgerDB.V2.InMemory
 import Ouroboros.Consensus.Util.IOLike (atomically)
+import qualified Ouroboros.Network.AnchoredFragment as AF
 import Ouroboros.Network.Block hiding (GenesisHash)
 import Ouroboros.Network.Point (WithOrigin (..))
 import System.Directory
@@ -161,8 +175,7 @@ synthesize ::
     GenTxs (CardanoBlock StandardCrypto)
   ) ->
   DBSynthesizerOptions ->
-  -- | The same Shelley genesis the 'ProtocolInfo' was built from; only its
-  -- epoch length is used, to interpret a 'ForgeLimitEpoch'.
+  -- | The protocol genesis supplies the epoch length and private network identifier.
   ShelleyGenesis ->
   -- | The directory of the ChainDB to forge into.
   FilePath ->
@@ -196,6 +209,19 @@ synthesize genTxs confOptions shelleyGenesis confDbDir (ProtocolInfo{pInfoConfig
         (\mbf -> allocate registry (const (BlockForging.mkBlockForging mbf)) BlockForging.finalize)
         mbfs
     let forgers = snd <$> allocatedForgers
+    transactions <- case synthLimit of
+      ForgeLimitSchedule dir count _ -> do
+        enabled <- getRTSStatsEnabled
+        unless enabled $ fail "scheduled measurements require +RTS -T"
+        unless
+          ( synthOpenMode == OpenCreate
+              && count > 0 && count <= maxBound `div` 42
+              && sgNetworkMagic shelleyGenesis `elem` [20261224, 20261225, 20261226, 20261227]
+              && length forgers == 1
+          ) $
+          fail "expected one private commitment forger and a new scheduled chain"
+        pure (scheduled dir pInfoConfig)
+      _ -> pure (genTxs pInfoConfig)
     let fCount = length forgers
     putStrLn $ "--> forger count: " ++ show fCount
     r <-
@@ -203,7 +229,9 @@ synthesize genTxs confOptions shelleyGenesis confDbDir (ProtocolInfo{pInfoConfig
         then do
           putStrLn $ "--> opening ChainDB on file system with mode: " ++ show synthOpenMode
           preOpenChainDB synthOpenMode confDbDir
-          let dbTracer = nullTracer
+          dbTracer <- case synthLimit of
+            ForgeLimitSchedule{} -> validationTracer
+            _ -> pure nullTracer
           ChainDB.withDB (ChainDB.updateTracer dbTracer dbArgs) $ \chainDB -> do
             slotNo <- do
               tip <- atomically (ChainDB.getTipPoint chainDB)
@@ -212,7 +240,7 @@ synthesize genTxs confOptions shelleyGenesis confDbDir (ProtocolInfo{pInfoConfig
                 At s -> succ s
 
             putStrLn $ "--> starting at: " ++ show slotNo
-            runForge epochSize slotNo synthLimit chainDB forgers pInfoConfig $ genTxs pInfoConfig
+            runForge epochSize slotNo synthLimit chainDB forgers pInfoConfig transactions
         else do
           putStrLn "--> no forgers found; leaving possibly existing ChainDB untouched"
           pure $ ForgeResult 0
@@ -252,3 +280,51 @@ preOpenChainDB mode db =
   listSubdirectories path = filterM isDir =<< listDirectory path
    where
     isDir p = doesDirectoryExist (path </> p)
+
+-- Each file is a list of CBOR-in-CBOR Conway transactions. Validate in
+-- order against the previous block and the accumulated intra-block diffs.
+scheduled ::
+  FilePath ->
+  TopLevelConfig (CardanoBlock StandardCrypto) ->
+  GenTxs (CardanoBlock StandardCrypto)
+scheduled dir cfg slot frk initial = do
+  raw <- BS.readFile (dir </> show (unSlotNo slot) ++ ".cbor")
+  batch <- either (fail . show) pure (Plain.decodeFull' raw)
+  let apply (state, acc) tx = do
+        let keys = getTransactionKeySets tx
+        values <- Forker.roforkerReadTables frk keys
+        let input = applyMempoolDiffs values keys state
+        (diff, valid) <- either (fail . show) pure $
+          runExcept (applyTx (configLedger cfg) DoNotIntervene slot tx input)
+        let next = prependMempoolDiffs state diff
+        next `seq` pure (next, valid : acc)
+  reverse . snd <$> foldM apply (initial, []) (map GenTxConway batch)
+
+-- The synthesizer waits for adoption before adding the next block. A
+-- multi-block candidate or a missing trace would invalidate this interval.
+validationTracer :: IO (Tracer IO (ChainDB.TraceEvent (CardanoBlock StandardCrypto)))
+validationTracer = do
+  pending <- newIORef Nothing
+  let observe (ChainDB.TraceAddBlockEvent (ChainDB.AddBlockValidation event)) =
+        case event of
+          ChainDB.UpdateLedgerDbTraceEvent
+            (Forker.StartedPushingBlockToTheLedgerDb _ _ (Forker.Pushing point)) -> do
+              previous <- readIORef pending
+              case previous of
+                Just{} -> fail "overlapping scheduled validation events"
+                Nothing -> do
+                  start <- getMonotonicTimeNSec
+                  writeIORef pending (Just (point, start))
+          ChainDB.ValidCandidate fragment -> do
+            end <- getMonotonicTimeNSec
+            sample <- readIORef pending
+            case sample of
+              Just (point, start)
+                | realPointToPoint point == castPoint (AF.headPoint fragment) -> do
+                    writeIORef pending Nothing
+                    putStrLn $
+                      "validated," ++ show (unSlotNo (realPointSlot point)) ++ "," ++ show (end - start)
+              _ -> fail "unmatched scheduled validation event"
+          _ -> pure ()
+      observe _ = pure ()
+  pure (mkTracer observe)
