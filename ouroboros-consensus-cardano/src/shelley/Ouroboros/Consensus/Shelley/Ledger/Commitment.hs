@@ -1,3 +1,4 @@
+{-# LANGUAGE DataKinds #-}
 {-# LANGUAGE DeriveAnyClass #-}
 {-# LANGUAGE DeriveGeneric #-}
 {-# LANGUAGE ScopedTypeVariables #-}
@@ -13,15 +14,15 @@ module Ouroboros.Consensus.Shelley.Ledger.Commitment
   , promote
   ) where
 
-import Cardano.Crypto.Hash (Hash, hashFromBytes, hashToBytes)
+import Cardano.Crypto.Hash (Hash, hashFromBytes, hashToBytes, hashToBytesShort)
 import Cardano.Ledger.BaseTypes.NonZero (unNonZero)
 import Cardano.Ledger.Coin (unCoin, unCompactCoin)
 import qualified Cardano.Ledger.Commitment as C
 import qualified Cardano.Ledger.Commitment.Pair as Pair
 import Cardano.Ledger.Conway (ConwayEra)
 import qualified Cardano.Ledger.Core as Core
-import Cardano.Ledger.Hashes (HASH)
-import Cardano.Ledger.Keys (KeyHash (..))
+import Cardano.Ledger.Hashes (HASH, extractHash)
+import Cardano.Ledger.Keys (KeyHash (..), KeyRole (StakePool))
 import Cardano.Ledger.Shelley.LedgerState
   ( EpochState (esSnapshots)
   , NewEpochState (nesEL, nesEs, nesPd)
@@ -31,12 +32,12 @@ import Cardano.Ledger.State
   , PoolDistr (..)
   , SnapShots (ssStakeMarkPoolDistr)
   )
+import Cardano.Ledger.TxIn (TxId (..))
 import Cardano.Protocol.Praos.BlockHeader (CommitmentRoot)
 import Cardano.Slotting.Slot (EpochNo (..), SlotNo (..))
-import Data.Foldable (foldl', toList)
+import Data.Foldable (toList)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
-import Data.MemPack (packByteString)
 import Data.Proxy (Proxy (..))
 import Data.Typeable (typeRep)
 import Data.Word (Word32, Word64)
@@ -65,6 +66,12 @@ promote _ _ _ = Nothing
 total :: PoolDistr -> Word64
 total = fromInteger . unCoin . unNonZero . pdTotalActiveStake
 
+-- A pool ID is already a ledger hash. Keep it compact through the
+-- accumulator instead of unpacking it and immediately copying it back.
+addWeight :: C.PoolAccumulator -> KeyHash StakePool -> IndividualPoolStake -> C.PoolAccumulator
+addWeight acc (KeyHash k) p =
+  C.addPoolShort acc (hashToBytesShort k) (unCompactCoin (individualTotalPoolStake p))
+
 -- Conway NEWEPOCH assigns the outgoing mark distribution to nesPd. Spend
 -- a bounded amount of work after validation, never during speculative ticks.
 prepare :: NewEpochState era -> Maybe Cache -> Maybe Cache
@@ -76,10 +83,7 @@ prepare state (Just (Cache epoch active (Pending acc)))
   start = fromIntegral (C.poolCount acc)
   budget = 16
   batch = Map.take budget (Map.drop start pools)
-  prefix = foldl' C.addPool acc
-    [ (hashToBytes k, unCompactCoin (individualTotalPoolStake p))
-    | (KeyHash k, p) <- Map.toAscList batch
-    ]
+  prefix = Map.foldlWithKey' addWeight acc batch
   done = start + budget >= Map.size pools
   step
     -- A zero active stake uses a nonzero denominator in the ledger.
@@ -99,9 +103,7 @@ prime magic state
 activeCache :: NewEpochState era -> Maybe Cache
 activeCache state = do
   let pd = nesPd state
-      add acc (KeyHash k) p =
-        C.addPool acc (hashToBytes k, unCompactCoin (individualTotalPoolStake p))
-  digest <- C.finishPools (total pd) (Map.foldlWithKey' add C.startPools (unPoolDistr pd))
+  digest <- C.finishPools (total pd) (Map.foldlWithKey' addWeight C.startPools (unPoolDistr pd))
   Just $! Cache (nesEL state) digest (Pending C.startPools)
 
 derive ::
@@ -119,7 +121,7 @@ derive magic (SlotNo slot) state body cached
   | otherwise = (Just root, Just cache)
  where
   current@(EpochNo epoch) = nesEL state
-  txs = map (packByteString . Core.txIdTx) (toList (body ^. Core.txSeqBlockBodyL))
+  txs = map (hashToBytes . extractHash . unTxId . Core.txIdTx) (toList (body ^. Core.txSeqBlockBodyL))
   tx = Pair.transactionRoot txs
   cache = case cached of
     Just c@(Cache e _ _) | e == current -> c
