@@ -86,14 +86,13 @@ prepare state (Just (Cache epoch active (Pending acc)))
   prefix = Map.foldlWithKey' addWeight acc batch
   done = start + budget >= Map.size pools
   step
-    -- A zero active stake uses a nonzero denominator in the ledger.
     -- Never reject a valid current block because a future root is unavailable.
-    | done = maybe Unavailable Ready (C.finishPools (total pd) prefix)
+    | done = maybe Unavailable Ready (C.finishLedgerPools (total pd) prefix)
     | otherwise = Pending prefix
 prepare _ cached = cached
 
 -- Bootstrap and recovery must use the actual branch's active distribution.
--- Empty transitional states need no digest until the ledger can elect a pool.
+-- An empty map has its own digest even when no pool can lead.
 prime :: forall era. ShelleyBasedEra era => Word32 -> NewEpochState era -> Maybe Cache
 prime magic state
   | magic /= 20261224 = Nothing
@@ -103,7 +102,7 @@ prime magic state
 activeCache :: NewEpochState era -> Maybe Cache
 activeCache state = do
   let pd = nesPd state
-  digest <- C.finishPools (total pd) (Map.foldlWithKey' addWeight C.startPools (unPoolDistr pd))
+  digest <- C.finishLedgerPools (total pd) (Map.foldlWithKey' addWeight C.startPools (unPoolDistr pd))
   Just $! Cache (nesEL state) digest (Pending C.startPools)
 
 derive ::
