@@ -722,6 +722,7 @@ translateLedgerStateConwayToDijkstraWrapper =
     TranslateLedgerState
       { translateLedgerStateWith = \_epochNo ->
           noNewTickingDiffs
+            . primeShelleyStakeRoot (SL.sgNetworkMagic $ shelleyLedgerGenesis $ unwrapLedgerConfig cfgDijkstra)
             . unFlip
             . unComp
             . SL.translateEra' (getDijkstraTranslationContext cfgDijkstra)

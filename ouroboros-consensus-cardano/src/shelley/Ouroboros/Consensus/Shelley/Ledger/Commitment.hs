@@ -4,7 +4,7 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
 
--- | Private Conway networks only. A producer cannot select the rule in a header.
+-- | Private Conway and Dijkstra networks only. A producer cannot select the rule in a header.
 module Ouroboros.Consensus.Shelley.Ledger.Commitment
   ( Cache
   , Root
@@ -20,7 +20,6 @@ import Cardano.Ledger.BaseTypes.NonZero (unNonZero)
 import Cardano.Ledger.Coin (unCoin, unCompactCoin)
 import qualified Cardano.Ledger.Commitment as C
 import qualified Cardano.Ledger.Commitment.Pair as Pair
-import Cardano.Ledger.Conway (ConwayEra)
 import qualified Cardano.Ledger.Core as Core
 import Cardano.Ledger.Hashes (HASH, extractHash)
 import Cardano.Ledger.Keys (KeyHash (..), KeyRole (StakePool))
@@ -45,7 +44,7 @@ import Data.Word (Word32, Word64)
 import GHC.Generics (Generic)
 import Lens.Micro ((^.))
 import NoThunks.Class (NoThunks)
-import Ouroboros.Consensus.Shelley.Eras (ShelleyBasedEra)
+import Ouroboros.Consensus.Shelley.Eras (ConwayEra, DijkstraEra, ShelleyBasedEra)
 
 type Root = Hash HASH CommitmentRoot
 
@@ -104,12 +103,18 @@ prepare state (Just (Cache epoch active (Pending acc)))
     | otherwise = Pending prefix
 prepare _ cached = cached
 
+-- The private fork activates in Conway. Its successor inherits v1 with
+-- top-level transaction IDs. No header field selects the format.
+enabled :: forall era. ShelleyBasedEra era => Word32 -> Proxy era -> Bool
+enabled magic era =
+  magic == 20261224
+    && (typeRep era == typeRep (Proxy @ConwayEra) || typeRep era == typeRep (Proxy @DijkstraEra))
+
 -- Bootstrap and recovery must use the actual branch's active distribution.
 -- An empty map has its own digest even when no pool can lead.
 prime :: forall era. ShelleyBasedEra era => Word32 -> NewEpochState era -> Maybe Cache
 prime magic state
-  | magic /= 20261224 = Nothing
-  | typeRep (Proxy @era) /= typeRep (Proxy @ConwayEra) = Nothing
+  | not (enabled magic (Proxy @era)) = Nothing
   | otherwise = activeCache state
 
 activeCache :: NewEpochState era -> Maybe Cache
@@ -136,8 +141,7 @@ derive ::
   Maybe Cache ->
   (Maybe Root, Maybe Cache)
 derive magic (SlotNo slot) state body cached
-  | magic /= 20261224 = (Nothing, Nothing)
-  | typeRep (Proxy @era) /= typeRep (Proxy @ConwayEra) = (Nothing, Nothing)
+  | not (enabled magic (Proxy @era)) = (Nothing, Nothing)
   | otherwise = (Just root, Just cache)
  where
   current@(EpochNo epoch) = nesEL state
