@@ -11,6 +11,7 @@ module Ouroboros.Consensus.Shelley.Ledger.Commitment
   , derive
   , prepare
   , prime
+  , resumedPools
   , promote
   ) where
 
@@ -50,18 +51,30 @@ type Root = Hash HASH CommitmentRoot
 
 -- No map or ledger thunk survives inside a cache. Each applied block owns
 -- its own prefix, so restoring an ancestor also restores its exact progress.
-data Cache = Cache !EpochNo !C.Digest !Preparation
+data Cache
+  = Cache !EpochNo !C.Digest !Preparation
+  | Completing !EpochNo !C.PoolAccumulator
   deriving (Show, Generic, NoThunks)
 
 data Preparation = Pending !C.PoolAccumulator | Ready !C.Digest | Unavailable
   deriving (Show, Generic, NoThunks)
 
--- Only a complete prefix for the immediate successor can cross a boundary.
+-- Conway rotates this branch's mark into the successor's active distribution.
+-- Carry only the accumulator through speculative ticks. A suffix is folded
+-- only if a block actually needs the new root.
 promote :: EpochNo -> EpochNo -> Maybe Cache -> Maybe Cache
-promote previous current (Just (Cache source _ (Ready digest)))
+promote previous current (Just (Cache source _ preparation))
   | source == previous, current > previous, current == succ previous =
-      Just $! Cache current digest (Pending C.startPools)
+      case preparation of
+        Ready digest -> Just $! Cache current digest (Pending C.startPools)
+        Pending acc | C.poolCount acc > 0 -> Just $! Completing current acc
+        _ -> Nothing
 promote _ _ _ = Nothing
+
+-- | Number of leaves available for completion in a ticked state.
+resumedPools :: Cache -> Word64
+resumedPools (Completing _ acc) = C.poolCount acc
+resumedPools _ = 0
 
 total :: PoolDistr -> Word64
 total = fromInteger . unCoin . unNonZero . pdTotalActiveStake
@@ -101,9 +114,17 @@ prime magic state
 
 activeCache :: NewEpochState era -> Maybe Cache
 activeCache state = do
-  let pd = nesPd state
-  digest <- C.finishLedgerPools (total pd) (Map.foldlWithKey' addWeight C.startPools (unPoolDistr pd))
+  digest <- finishActive C.startPools (nesPd state)
   Just $! Cache (nesEL state) digest (Pending C.startPools)
+
+finishActive :: C.PoolAccumulator -> PoolDistr -> Maybe C.Digest
+finishActive acc pd
+  | count > fromIntegral (Map.size pools) = Nothing
+  | otherwise = C.finishLedgerPools (total pd) (Map.foldlWithKey' addWeight acc remaining)
+ where
+  pools = unPoolDistr pd
+  count = C.poolCount acc
+  remaining = Map.drop (fromIntegral count) pools
 
 derive ::
   forall era.
@@ -122,9 +143,12 @@ derive magic (SlotNo slot) state body cached
   current@(EpochNo epoch) = nesEL state
   txs = map (hashToBytes . extractHash . unTxId . Core.txIdTx) (toList (body ^. Core.txSeqBlockBodyL))
   tx = Pair.transactionRoot txs
-  cache = case cached of
-    Just c@(Cache e _ _) | e == current -> c
-    _ -> fromMaybe (error "inconsistent active stake") (activeCache state)
-  Cache _ stake _ = cache
+  activate d = (d, Cache current d (Pending C.startPools))
+  cold = fromMaybe (error "inconsistent active stake") (finishActive C.startPools (nesPd state))
+  (stake, cache) = case cached of
+    Just c@(Cache e d _) | e == current -> (d, c)
+    Just (Completing e acc) | e == current ->
+      activate (fromMaybe cold (finishActive acc (nesPd state)))
+    _ -> activate cold
   digest = Pair.combine (C.Context (fromIntegral magic) slot epoch) tx stake
   root = fromMaybe (error "BLAKE2b-256 digest width") (hashFromBytes digest)
