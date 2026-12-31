@@ -8,7 +8,7 @@
 
 -- | Off-chain measurements only. This code never participates in block
 -- production, validation, chain selection or the network protocol.
-module Cardano.Tools.DBAnalyser.Commitments (withCommitments) where
+module Cardano.Tools.DBAnalyser.Commitments (withCommitments, aggregateMode) where
 
 #ifdef DISABLE_COMMITMENT_BENCH
 import Ouroboros.Consensus.Block (BlockConfig)
@@ -245,7 +245,36 @@ readiness network mode run = do
               Builder.word64BE epoch <> Builder.word64BE total
                 <> Builder.word32BE (fromIntegral (length rows)) <> foldMap row rows
 
+-- Force every result and bind its position while retaining just one digest.
+-- The disabled control pays for the same audit fold over zero roots.
+aggregate :: Word64 -> Bool -> (Step Block -> IO a) -> IO a
+aggregate network enabled run = do
+  let !zero = B.replicate 32 0
+  cache <- newIORef Nothing
+  audit <- newIORef (0 :: Word64, zero)
+  answer <- timed "replay" $ run $ \blk st -> do
+    let SlotNo slot = blockSlot blk
+        (epoch,pd) = active st
+    !root <- if enabled then do
+        previous <- readIORef cache
+        let next@(Cache _ stake _) = encodeStake st epoch pd previous
+            !tx = Pair.transactionRoot (txIds blk)
+        writeIORef cache (Just next)
+        pure $! Pair.combine (C.Context network slot epoch) tx stake
+      else pure zero
+    (count, digest) <- readIORef audit
+    let !nextDigest = C.hashBytes (digest <> C.u64 slot <> root)
+        !nextCount = count + 1
+    writeIORef audit (nextCount, nextDigest)
+  (count, digest) <- readIORef audit
+  Builder.hPutBuilder stderr $
+    "aggregate_blocks=" <> Builder.word64Dec count
+      <> " digest=" <> Builder.byteStringHex digest <> Builder.char8 '\n'
+  pure answer
+
 benchmark :: Word64 -> String -> DB.LedgerDB' IO Block -> (Step Block -> IO a) -> IO a
+benchmark network "aggregate-off" _ run = aggregate network False run
+benchmark network "aggregate-encoder" _ run = aggregate network True run
 benchmark network "readiness-off" _ run = readiness network Disabled run
 benchmark network "readiness-on" _ run = readiness network (Tree (Pair.txRoot . Pair.transactions)) run
 benchmark network "readiness-root" _ run = readiness network (Tree Pair.transactionRoot) run
@@ -255,3 +284,11 @@ benchmark network mode db run = do
   tip <- IO.atomically $ DB.getVolatileTip db
   pairReplay network mode (ledgerState tip) run
 #endif
+
+
+-- Keep the ledger operations identical in both aggregate modes. The only
+-- output is the process summary, even when an output path was supplied.
+aggregateMode :: IO Bool
+aggregateMode = do
+  mode <- lookupEnv "CARDANO_COMMITMENT_BENCH"
+  pure (mode == Just "aggregate-off" || mode == Just "aggregate-encoder")

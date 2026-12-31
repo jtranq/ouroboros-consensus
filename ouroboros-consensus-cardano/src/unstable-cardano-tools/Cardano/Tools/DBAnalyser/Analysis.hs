@@ -31,7 +31,7 @@ import Cardano.Tools.DBAnalyser.CSV
   ( computeAndWriteLine
   , writeHeaderLine
   )
-import Cardano.Tools.DBAnalyser.Commitments (withCommitments)
+import Cardano.Tools.DBAnalyser.Commitments (aggregateMode, withCommitments)
 import Cardano.Tools.DBAnalyser.HasAnalysis (HasAnalysis)
 import qualified Cardano.Tools.DBAnalyser.HasAnalysis as HasAnalysis
 import Cardano.Tools.DBAnalyser.Types
@@ -619,24 +619,27 @@ benchmarkLedgerOps ::
   LedgerApplicationMode ->
   Analysis blk StartFromLedgerState
 benchmarkLedgerOps mOutfile ledgerAppMode AnalysisEnv{db, registry, startFrom, cfg, limit} = do
-  -- We default to CSV when the no output file is provided (and thus the results are output to stdout).
-  outFormat <- F.getOutputFormat mOutfile
-
-  withFile mOutfile $ \outFileHandle -> do
-    F.writeMetadata outFileHandle outFormat ledgerAppMode
-    F.writeHeader outFileHandle outFormat
-
-    withCommitments (topLevelConfigBlock cfg) initLedger $ \step ->
-      void $
-        processAll
-          db
-          registry
-          ((,) <$> GetBlock <*> GetBlockSize)
-          startFrom
-          limit
-          ()
-          (process step initLedger initial outFileHandle outFormat)
-    pure Nothing
+  summary <- aggregateMode
+  let run output =
+        withCommitments (topLevelConfigBlock cfg) initLedger $ \step ->
+          void $
+            processAll
+              db
+              registry
+              ((,) <$> GetBlock <*> GetBlockSize)
+              startFrom
+              limit
+              ()
+              (process step initLedger initial output)
+  if summary
+    then run Nothing
+    else do
+      outFormat <- F.getOutputFormat mOutfile
+      withFile mOutfile $ \outFileHandle -> do
+        F.writeMetadata outFileHandle outFormat ledgerAppMode
+        F.writeHeader outFileHandle outFormat
+        run (Just (outFileHandle, outFormat))
+  pure Nothing
  where
   ccfg = topLevelConfigProtocol cfg
   lcfg = topLevelConfigLedger cfg
@@ -647,22 +650,25 @@ benchmarkLedgerOps mOutfile ledgerAppMode AnalysisEnv{db, registry, startFrom, c
     (blk -> LedgerState blk DiffMK -> IO ()) ->
     LedgerDB.LedgerDB' IO blk ->
     LedgerDB.TestInternals' IO blk ->
-    IO.Handle ->
-    F.OutputFormat ->
+    Maybe (IO.Handle, F.OutputFormat) ->
     () ->
     (blk, SizeInBytes) ->
     IO ()
-  process step ledgerDB intLedgerDB outFileHandle outFormat _ (blk, sz) = do
+  process step ledgerDB intLedgerDB output _ (blk, sz) = do
     (prevLedgerState, tables) <- LedgerDB.withTipForker ledgerDB $ \frk -> do
       st <- IOLike.atomically $ LedgerDB.forkerGetLedgerState frk
       tbs <- LedgerDB.forkerReadTables frk (getBlockKeySets blk)
       pure (st, tbs)
-    prevRtsStats <- GC.getRTSStats
+    prev <- traverse (const GC.getRTSStats) output
     let
       -- Compute how many nanoseconds the mutator used from the last
       -- recorded 'elapsedTime' till the end of the execution of the given
       -- action. This function forces the evaluation of its argument's
       -- result.
+      time :: IO a -> IO (a, GC.RtsTime)
+      time act | Nothing <- output = do
+        !r <- act
+        pure (r, 0)
       time act = do
         tPrev <- GC.mutator_elapsed_ns <$> GC.getRTSStats
         !r <- act
@@ -679,36 +685,39 @@ benchmarkLedgerOps mOutfile ledgerAppMode AnalysisEnv{db, registry, startFrom, c
     let !tkLdgrSt' = applyDiffs (prevLedgerState `withLedgerTables` tables) tkLdgrSt
     (!newLedger, tBlkApp) <- time $ applyTheBlock tkLdgrSt'
 
-    currentRtsStats <- GC.getRTSStats
+    current <- traverse (const GC.getRTSStats) output
     step blk (prependDiffs tkLdgrSt newLedger)
-    let
-      currentMinusPrevious :: Num a => (GC.RTSStats -> a) -> a
-      currentMinusPrevious f = f currentRtsStats - f prevRtsStats
-      major_gcs = currentMinusPrevious GC.major_gcs
-      slotDataPoint =
-        DP.SlotDataPoint
-          { DP.slot = realPointSlot rp
-          , DP.slotGap = slot `slotCount` getTipSlot prevLedgerState
-          , DP.totalTime = currentMinusPrevious GC.elapsed_ns `div` 1000
-          , DP.mut = currentMinusPrevious GC.mutator_elapsed_ns `div` 1000
-          , DP.gc = currentMinusPrevious GC.gc_elapsed_ns `div` 1000
-          , DP.majGcCount = major_gcs
-          , DP.minGcCount = currentMinusPrevious GC.gcs - major_gcs
-          , DP.allocatedBytes = currentMinusPrevious GC.allocated_bytes
-          , DP.mut_forecast = tForecast `div` 1000
-          , DP.mut_headerTick = tHdrTick `div` 1000
-          , DP.mut_headerApply = tHdrApp `div` 1000
-          , DP.mut_blockTick = tBlkTick `div` 1000
-          , DP.mut_blockApply = tBlkApp `div` 1000
-          , DP.blockByteSize = getSizeInBytes sz
-          , DP.blockStats = DP.BlockStats $ HasAnalysis.blockStats blk
-          }
+    case (output, prev, current) of
+      (Just (outFileHandle, outFormat), Just prevRtsStats, Just currentRtsStats) -> do
+        let
+          currentMinusPrevious :: Num a => (GC.RTSStats -> a) -> a
+          currentMinusPrevious f = f currentRtsStats - f prevRtsStats
+          major_gcs = currentMinusPrevious GC.major_gcs
+          slotDataPoint =
+            DP.SlotDataPoint
+              { DP.slot = realPointSlot rp
+              , DP.slotGap = slot `slotCount` getTipSlot prevLedgerState
+              , DP.totalTime = currentMinusPrevious GC.elapsed_ns `div` 1000
+              , DP.mut = currentMinusPrevious GC.mutator_elapsed_ns `div` 1000
+              , DP.gc = currentMinusPrevious GC.gc_elapsed_ns `div` 1000
+              , DP.majGcCount = major_gcs
+              , DP.minGcCount = currentMinusPrevious GC.gcs - major_gcs
+              , DP.allocatedBytes = currentMinusPrevious GC.allocated_bytes
+              , DP.mut_forecast = tForecast `div` 1000
+              , DP.mut_headerTick = tHdrTick `div` 1000
+              , DP.mut_headerApply = tHdrApp `div` 1000
+              , DP.mut_blockTick = tBlkTick `div` 1000
+              , DP.mut_blockApply = tBlkApp `div` 1000
+              , DP.blockByteSize = getSizeInBytes sz
+              , DP.blockStats = DP.BlockStats $ HasAnalysis.blockStats blk
+              }
 
-      slotCount (SlotNo i) = \case
-        Slotting.Origin -> i
-        Slotting.At (SlotNo j) -> i - j
+          slotCount (SlotNo i) = \case
+            Slotting.Origin -> i
+            Slotting.At (SlotNo j) -> i - j
 
-    F.writeDataPoint outFileHandle outFormat slotDataPoint
+        F.writeDataPoint outFileHandle outFormat slotDataPoint
+      _ -> pure ()
 
     LedgerDB.push intLedgerDB $ ExtLedgerState (prependDiffs tkLdgrSt newLedger) newHeader
    where
