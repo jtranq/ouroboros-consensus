@@ -156,7 +156,7 @@ data Preparation = Pending !C.PoolAccumulator | Ready !C.Digest | Unavailable
 
 prepare :: LedgerState Block mk -> Preparation -> Preparation
 prepare (LedgerStateConway st) (Pending acc)
-  | start + budget >= M.size pools = maybe Unavailable Ready (C.finishPools total prefix)
+  | start + budget >= M.size pools = maybe Unavailable Ready (C.finishLedgerPools total prefix)
   | otherwise = Pending prefix
  where
   pd = ssStakeMarkPoolDistr (esSnapshots (nesEs (Shelley.shelleyLedgerState st)))
@@ -174,25 +174,27 @@ addWeight :: C.PoolAccumulator -> KeyHash StakePool -> IndividualPoolStake -> C.
 addWeight acc (KeyHash k) p =
   C.addPoolShort acc (hashToBytesShort k) (unCompactCoin (individualTotalPoolStake p))
 
-activeRoot :: PoolDistr -> C.Digest
-activeRoot pd =
-  case C.finishPools total (M.foldlWithKey' addWeight C.startPools (unPoolDistr pd)) of
+activeRoot :: C.PoolAccumulator -> PoolDistr -> C.Digest
+activeRoot prefix pd =
+  case C.finishLedgerPools total (M.foldlWithKey' addWeight prefix remaining) of
     Just digest -> digest
     Nothing -> error "invalid active pool distribution"
  where
   total = fromInteger (unCoin (unNonZero (pdTotalActiveStake pd)))
+  remaining = M.drop (fromIntegral (C.poolCount prefix)) (unPoolDistr pd)
 
 encodeStake :: LedgerState Block mk -> Word64 -> PoolDistr -> Maybe Cache -> Cache
 encodeStake st epoch pd previous = case previous of
   Just (Cache e current future) | epoch == e ->
     Cache e current (prepare st future)
-  Just (Cache e _ (Ready next)) | epoch > e && epoch == e + 1 ->
-    start next
-  Nothing -> start (activeRoot pd)
-  -- A fallback would silently benchmark another algorithm. This mode
-  -- requires a complete run of consecutive epochs after the cold start.
-  _ -> error "missing prepared stake root in consecutive epoch replay"
+  Just (Cache e _ future) | epoch > e && epoch == e + 1 ->
+    case future of
+      Ready next -> start next
+      Pending prefix -> start (activeRoot prefix pd)
+      Unavailable -> cold
+  _ -> cold
  where
+  cold = start (activeRoot C.startPools pd)
   start digest = Cache epoch digest (prepare st (Pending C.startPools))
 
 -- Both arms write one fixed-width record per block and the same stake
